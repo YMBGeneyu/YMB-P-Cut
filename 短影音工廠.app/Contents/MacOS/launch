@@ -1,0 +1,15 @@
+#!/bin/zsh
+umask 077
+app_root="$(cd -- "$(dirname -- "$0")/../../.." && pwd)" || exit 1
+export PATH="/opt/homebrew/opt/ffmpeg-full/bin:/usr/local/opt/ffmpeg-full/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+cd -- "$app_root" || exit 1
+if [[ ! -x "$app_root/.venv/bin/python" || ! -f "$app_root/gui.py" ]]; then
+  /usr/bin/osascript -e 'display alert "短影音工廠尚未安裝完整" message "請在工具資料夾執行重新安裝.command，或請維護人員協助。" as critical'
+  exit 1
+fi
+"$app_root/.venv/bin/python" "$app_root/gui.py" >> "$app_root/gui.log" 2>&1
+launch_status=$?
+if [[ $launch_status -ne 0 ]]; then
+  /usr/bin/osascript -e 'display alert "短影音工廠未能啟動" message "請把工具資料夾內的 gui.log 交給維護人員。" as critical'
+fi
+exit $launch_status

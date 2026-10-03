@@ -1,0 +1,92 @@
+import importlib.util
+import json
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import Mock
+
+ROOT = Path(__file__).resolve().parents[1]
+SPEC = importlib.util.spec_from_file_location("video_factory_gui", ROOT / "gui.py")
+gui = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(gui)
+
+
+def valid_values():
+    return {"brand":"品牌","product_name":"產品","product_id":"p-1","ta":"上班族","theme":"便利","direction":"示範","cta":"立即了解","target_seconds":"30","count":"12","approved_claims":"核准 A\n\n核准 B","forbidden_claims":"禁語","music_file":""}
+
+
+class GuiHelperTests(unittest.TestCase):
+    def test_validate_brief_excludes_secrets_and_cloud_consent(self):
+        values=valid_values()|{"api_key":"sk-secret","allow_cloud":True,"include_images":True}
+        brief=gui.validate_brief(values)
+        with tempfile.TemporaryDirectory() as directory:
+            path=Path(directory)/"brief.json"; path.write_text(json.dumps(brief),encoding="utf-8")
+            self.assertNotIn("sk-secret",path.read_text(encoding="utf-8"))
+        self.assertNotIn("allow_cloud",brief); self.assertNotIn("include_images",brief)
+        self.assertEqual(brief["approved_claims"],["核准 A","核准 B"])
+
+    def test_validate_brief_ranges_and_id(self):
+        for key,value in (("target_seconds",7),("target_seconds",181),("count",0),("count",301),("product_id","bad id")):
+            values=valid_values(); values[key]=value
+            with self.assertRaises(ValueError): gui.validate_brief(values)
+
+    def test_cloud_scope_is_explicit(self):
+        text=gui.cloud_scope_text(["source-a","source-b"],False)
+        self.assertIn("2 個",text); self.assertIn("source-a",text); self.assertIn("不含任何畫面",text)
+        self.assertNotIn("完整原片",text)
+
+    def test_draft_versions_accepts_current_and_compatible_shape(self):
+        self.assertEqual(gui.draft_versions({"versions":[{"id":"v1"}]})[0]["id"],"v1")
+        self.assertEqual(gui.draft_versions({"videos":[{"video_id":"v2"}]})[0]["video_id"],"v2")
+
+    def test_draft_path_must_stay_in_current_product(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory)/"product"; root.mkdir()
+            self.assertTrue(gui.path_is_inside(root/"plans"/"draft.json",root))
+            self.assertFalse(gui.path_is_inside(Path(directory)/"other"/"draft.json",root))
+
+    def test_validated_plan_is_product_relative_and_requires_versions(self):
+        with tempfile.TemporaryDirectory() as directory:
+            product=Path(directory)/"product"; plan=product/"plans"/"approved"/"plan.json"
+            plan.parent.mkdir(parents=True)
+            plan.write_text(json.dumps({"settings":{},"versions":[{"sequence":[{"source_id":"s"}]}]}),encoding="utf-8")
+            self.assertEqual(gui.validated_plan_relative(product,plan),"plans/approved/plan.json")
+            plan.write_text(json.dumps({"settings":{},"versions":[]}),encoding="utf-8")
+            with self.assertRaises(ValueError): gui.validated_plan_relative(product,plan)
+
+    def test_validated_plan_rejects_other_product(self):
+        with tempfile.TemporaryDirectory() as directory:
+            product=Path(directory)/"product"; other=Path(directory)/"other"/"plans"/"x"/"plan.json"
+            other.parent.mkdir(parents=True); other.write_text(json.dumps({"settings":{},"versions":[{"sequence":[{}]}]}),encoding="utf-8")
+            with self.assertRaises(ValueError): gui.validated_plan_relative(product,other)
+
+    def test_mock_backend_is_blocked_without_consent(self):
+        backend=Mock()
+        with tempfile.TemporaryDirectory() as directory, self.assertRaises(ValueError):
+            gui.call_ai_backend(backend,product=Path(directory),brief=gui.validate_brief(valid_values()),api_key="secret",model="test",allow_cloud=False,source_ids=["s1"],include_images=False,max_requests=20,progress=lambda _message:None)
+        backend.plan_with_ai.assert_not_called()
+
+    def test_mock_backend_receives_only_selected_scope(self):
+        backend=Mock()
+        with tempfile.TemporaryDirectory() as directory:
+            backend.plan_with_ai.return_value=Path(directory)/"draft.json"
+            gui.call_ai_backend(backend,product=Path(directory),brief=gui.validate_brief(valid_values()),api_key="secret",model="test",allow_cloud=True,source_ids=["selected"],include_images=False,max_requests=7,progress=lambda _message:None)
+        sent=backend.plan_with_ai.call_args.kwargs
+        self.assertEqual(sent["brief"]["allowed_source_ids"],["selected"])
+        self.assertFalse(sent["brief"]["include_images"]); self.assertEqual(sent["brief"]["max_requests"],7)
+        self.assertNotIn("api_key",sent["brief"])
+
+    def test_gui_brief_passes_real_backend_schema(self):
+        backend=gui._module("video_factory_ai_schema_test","ai_workflow.py")
+        scoped=dict(gui.validate_brief(valid_values()),allowed_source_ids=["selected"],include_images=False,max_requests=7)
+        validated=backend._validate_brief(scoped)
+        self.assertEqual(validated["ta"],"上班族"); self.assertEqual(validated["allowed_source_ids"],["selected"])
+
+    @unittest.skipUnless(os.environ.get("VIDEO_FACTORY_GUI_SMOKE")=="1","需要 macOS GUI session")
+    def test_real_tk_window_constructs(self):
+        app=gui.VideoFactoryApp(); app.update_idletasks()
+        self.assertEqual(len(app.tabs.tabs()),4); app.destroy()
+
+
+if __name__=="__main__": unittest.main()

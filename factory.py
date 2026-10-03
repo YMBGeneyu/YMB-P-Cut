@@ -36,7 +36,7 @@ class FactoryError(Exception):
 
 def _now_id(prefix: str) -> str:
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-    return f"{prefix}-{stamp}-{uuid.uuid4().hex[:6]}"
+    return f"{prefix}-{stamp}-{uuid.uuid4().hex[:16]}"
 
 
 def _read_json(path: Path) -> Any:
@@ -215,6 +215,11 @@ def _whisper_transcript_segments(raw_segments: list[Any]) -> list[dict[str, Any]
             except (KeyError, TypeError, ValueError):
                 continue
             if math.isfinite(start) and math.isfinite(end) and start >= 0 and end > start and text:
+                if end - start > 8.0:
+                    raise FactoryError(
+                        "逐字稿片段超過 8 秒但缺少 word timestamps；請重新產生詞級時間碼，"
+                        "工具不會猜測或捏造文字時間"
+                    )
                 flattened_words.append({"start": start, "end": end, "word": text, "indivisible": True})
             continue
         for word in words:
@@ -245,20 +250,28 @@ def _whisper_transcript_segments(raw_segments: list[Any]) -> list[dict[str, Any]
             })
         pending.clear()
 
-    for word in flattened_words:
+    for index, word in enumerate(flattened_words):
         if word.get("indivisible"):
             finish_pending()
             pending.append(word)
             finish_pending()
             continue
+        # Cut before adding the next complete word when it would push this
+        # review unit past eight seconds.  Word timestamp boundaries are never
+        # invented or split.
+        if pending and float(word["end"]) - float(pending[0]["start"]) > 8.0:
+            finish_pending()
         pending.append(word)
         duration = float(pending[-1]["end"]) - float(pending[0]["start"])
         text = "".join(str(item["word"]) for item in pending).strip()
         clause_end = text.endswith(CLAUSE_ENDINGS)
-        # Prefer a real spoken clause boundary.  A hard 8-second cut can split
-        # Chinese tokens such as 包／裝 and damage meaning, so long clauses are
-        # left intact for review instead of inventing a semantic boundary.
-        if duration >= 2.0 and clause_end:
+        next_word = flattened_words[index + 1] if index + 1 < len(flattened_words) else None
+        pause_after = (
+            next_word is not None
+            and not next_word.get("indivisible")
+            and float(next_word["start"]) - float(word["end"]) >= 0.65
+        )
+        if (duration >= 2.0 and clause_end) or (duration >= 1.0 and pause_after):
             finish_pending()
     finish_pending()
 
@@ -266,7 +279,7 @@ def _whisper_transcript_segments(raw_segments: list[Any]) -> list[dict[str, Any]
     if len(chunks) >= 2 and chunks[-1]["end"] - chunks[-1]["start"] < 2.0:
         tail = chunks.pop()
         previous = chunks[-1]
-        if tail["start"] >= previous["end"] and tail["end"] - previous["start"] <= 10.0:
+        if tail["start"] >= previous["end"] and tail["end"] - previous["start"] <= 8.0:
             previous["end"] = tail["end"]
             previous["text"] = (previous["text"] + tail["text"]).strip()
         else:
@@ -274,11 +287,19 @@ def _whisper_transcript_segments(raw_segments: list[Any]) -> list[dict[str, Any]
     return chunks
 
 
-def transcribe(root: Path) -> None:
+def transcribe(root: Path, source_ids: list[str] | None = None, force: bool = False) -> None:
     _load_config(root)
     sources = _load_sources(root, require_media=True)
     if not sources:
         raise FactoryError("sources.json 還沒有來源影片")
+    if source_ids is not None:
+        if not isinstance(source_ids, list) or not source_ids or any(not isinstance(item, str) or not item.strip() for item in source_ids):
+            raise FactoryError("source_ids 必須是非空白來源 id 陣列")
+        requested = {item.strip() for item in source_ids}
+        unknown = requested - {source["id"] for source in sources}
+        if unknown:
+            raise FactoryError(f"找不到來源 id：{', '.join(sorted(unknown))}")
+        sources = [source for source in sources if source["id"] in requested]
     whisper = _require_program("whisper")
     ffmpeg = _require_program("ffmpeg")
     whisper_model = Path(__file__).resolve().parent / "models" / "base.pt"
@@ -289,7 +310,7 @@ def transcribe(root: Path) -> None:
     skipped = 0
     for source in sources:
         destination = _inside(root, source["transcript_file"], "transcript_file")
-        if destination.exists():
+        if destination.exists() and not force:
             print(f"略過 {source['id']}：逐字稿已存在（不覆蓋）")
             skipped += 1
             continue
@@ -320,6 +341,11 @@ def transcribe(root: Path) -> None:
             transcript = _whisper_transcript_segments(segments)
             if not transcript:
                 raise FactoryError(f"whisper 未在 {source['id']} 產生可用逐字稿")
+            if destination.exists():
+                backup_dir = root / "transcripts" / "backups"
+                backup_dir.mkdir(parents=True, exist_ok=True)
+                backup = backup_dir / f"{destination.stem}-{uuid.uuid4().hex}.json"
+                shutil.copy2(destination, backup)
             _write_json(destination, transcript)
             completed += 1
     print(f"轉錄完成 {completed} 支，略過 {skipped} 支。新片段皆為 approved: false，請人工核准後再規劃。")
@@ -457,6 +483,8 @@ def plan(root: Path) -> Path:
     candidates = _approved_candidates(root, sources, config["theme"]["keywords"])
     versions, notes = _make_versions(config, candidates)
     run_id = _now_id("plan")
+    for number, version in enumerate(versions, 1):
+        version["video_id"] = f"{config['product_id']}-{run_id}-{number:03d}"
     plan_path = root / "plans" / run_id / "plan.json"
     document = {
         "schema_version": 1,
@@ -565,6 +593,49 @@ def _ffmpeg_missing_glyphs(stderr: str) -> bool:
     )
 
 
+def _layout_filters(input_label: str, prefix: str, output_label: str) -> list[str]:
+    """Build the shared 9:16 blurred-background/full-frame layout."""
+    return [
+        f"{input_label}setpts=PTS-STARTPTS,split=2[{prefix}bgsrc][{prefix}fgsrc]",
+        f"[{prefix}bgsrc]scale=1080:1920:force_original_aspect_ratio=increase,"
+        f"crop=1080:1920,gblur=sigma=30[{prefix}bg]",
+        f"[{prefix}fgsrc]scale=1080:1920:force_original_aspect_ratio=decrease[{prefix}fg]",
+        f"[{prefix}bg][{prefix}fg]overlay=(W-w)/2:(H-h)/2,fps=30,format=yuv420p{output_label}",
+    ]
+
+
+def preview_frame(root: Path, source_file: str, second: float) -> Path:
+    """Render one review frame with exactly the same layout as final output."""
+    root = Path(root).expanduser().resolve()
+    media = _inside(root, source_file, "source_file", must_exist=True)
+    try:
+        position = float(second)
+    except (TypeError, ValueError) as exc:
+        raise FactoryError("preview second 必須是數字") from exc
+    if not math.isfinite(position) or position < 0:
+        raise FactoryError("preview second 必須是有限的非負數")
+    ffmpeg = _require_program("ffmpeg")
+    ffprobe = _require_program("ffprobe")
+    duration = _probe_duration(ffprobe, media)
+    if position >= duration:
+        raise FactoryError(f"preview second {position:g} 必須小於來源影片片長 {duration:.3f} 秒")
+    previews = root / "previews"
+    previews.mkdir(parents=True, exist_ok=True)
+    destination = previews / f"preview-{uuid.uuid4().hex}.jpg"
+    filters = _layout_filters("[0:v]", "preview", "[vout]")
+    command = [
+        ffmpeg, "-hide_banner", "-nostdin", "-y", "-filter_complex_threads", "1",
+        "-ss", f"{position:.3f}", "-i", str(media),
+        "-filter_complex", ";".join(filters), "-map", "[vout]", "-frames:v", "1", "-q:v", "2", str(destination),
+    ]
+    result = subprocess.run(command, capture_output=True, text=True)
+    if result.returncode != 0 or not destination.is_file():
+        destination.unlink(missing_ok=True)
+        detail = (result.stderr or result.stdout).strip()[-1200:]
+        raise FactoryError(f"preview 產生失敗：{detail}")
+    return destination
+
+
 def _latest_plan(root: Path) -> Path:
     plans = sorted((root / "plans").glob("*/plan.json"), key=lambda path: path.stat().st_mtime, reverse=True)
     if not plans:
@@ -664,6 +735,7 @@ def render(root: Path, selected_plan: str | None) -> Path:
     }
     manifest_path = output_dir / "manifest.json"
     duration_cache: dict[Path, float] = {}
+    seen_video_ids: set[str] = set()
     for render_number, version in enumerate(versions, 1):
         version_object = version if isinstance(version, dict) else {}
         record = {
@@ -674,6 +746,7 @@ def render(root: Path, selected_plan: str | None) -> Path:
             "sequence": version_object.get("sequence"),
             "actual_seconds": None,
             "output_file": None,
+            "preview_file": None,
             "error": None,
         }
         manifest["videos"].append(record)
@@ -683,6 +756,10 @@ def render(root: Path, selected_plan: str | None) -> Path:
                 raise FactoryError("version 格式錯誤")
             if not isinstance(version.get("video_id"), str) or not version["video_id"].strip():
                 raise FactoryError("video_id 必須是非空白字串")
+            video_id = version["video_id"].strip()
+            if video_id in seen_video_ids:
+                raise FactoryError(f"video_id 在計畫內重複：{video_id}")
+            seen_video_ids.add(video_id)
             sequence = version.get("sequence")
             if not isinstance(sequence, list) or not sequence:
                 raise FactoryError("sequence 為空")
@@ -730,7 +807,9 @@ def render(root: Path, selected_plan: str | None) -> Path:
             sequence = normalized_sequence
             record["sequence"] = sequence
             record["actual_seconds"] = round(sum(float(item["duration"]) for item in sequence), 3)
-            safe_filename = f"video-{render_number:03d}"
+            safe_id = re.sub(r"[^A-Za-z0-9._-]+", "-", video_id).strip("-._")[:60] or "video"
+            id_hash = hashlib.sha256(video_id.encode("utf-8")).hexdigest()[:12]
+            safe_filename = f"{render_number:03d}-{safe_id}-{id_hash}-{run_id}"
             ass_path = output_dir / f"{safe_filename}.ass"
             _write_ass(ass_path, sequence, str(version.get("cta", "")), font_name)
             # libavfilter's nested quoting cannot represent every macOS path
@@ -748,29 +827,26 @@ def render(root: Path, selected_plan: str | None) -> Path:
                     staged_font_dir.mkdir()
                     shutil.copy2(font_path, staged_font_dir / font_path.name)
                 command = [ffmpeg, "-hide_banner", "-nostdin", "-y", "-filter_complex_threads", "1"]
-                for media in media_paths:
-                    command.extend(["-i", str(media)])
+                for media, item in zip(media_paths, sequence):
+                    command.extend([
+                        "-ss", f"{float(item['start']):.3f}",
+                        "-t", f"{float(item['duration']):.3f}",
+                        "-i", str(media),
+                    ])
                 if music_path:
                     command.extend(["-stream_loop", "-1", "-i", str(music_path)])
                 filters = []
                 video_labels = []
                 audio_labels = []
                 for index, item in enumerate(sequence):
-                    start = float(item["start"])
-                    end = float(item["end"])
-                    filters.append(
-                        f"[{index}:v]trim=start={start}:end={end},setpts=PTS-STARTPTS,"
-                        "scale=1080:1920:force_original_aspect_ratio=decrease,"
-                        "pad=1080:1920:(ow-iw)/2:(oh-ih)/2:black,fps=30,format=yuv420p"
-                        f"[v{index}]"
-                    )
+                    filters.extend(_layout_filters(f"[{index}:v]", f"clip{index}", f"[v{index}]"))
                     if media_has_audio[index]:
                         filters.append(
-                            f"[{index}:a]atrim=start={start}:end={end},asetpts=PTS-STARTPTS,"
+                            f"[{index}:a]asetpts=PTS-STARTPTS,"
                             f"aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo[a{index}]"
                         )
                     else:
-                        duration = end - start
+                        duration = float(item["duration"])
                         filters.append(f"anullsrc=r=48000:cl=stereo,atrim=duration={duration}[a{index}]")
                     video_labels.append(f"[v{index}]")
                     audio_labels.append(f"[a{index}]")
@@ -805,8 +881,18 @@ def render(root: Path, selected_plan: str | None) -> Path:
                 output_path.unlink(missing_ok=True)
                 detail = (result.stderr or "").strip()[-1800:]
                 raise FactoryError(f"字幕字體缺少必要字形，已停止此成品：{detail}")
+            preview_path = output_dir / f"{safe_filename}.preview.jpg"
+            preview_result = subprocess.run([
+                ffmpeg, "-hide_banner", "-nostdin", "-y", "-i", str(output_path),
+                "-frames:v", "1", "-q:v", "2", str(preview_path),
+            ], capture_output=True, text=True)
+            if preview_result.returncode != 0 or not preview_path.is_file():
+                preview_path.unlink(missing_ok=True)
+                detail = (preview_result.stderr or preview_result.stdout).strip()[-1200:]
+                raise FactoryError(f"preview 產生失敗：{detail}")
             record["status"] = "rendered"
             record["output_file"] = _relative(root, output_path)
+            record["preview_file"] = _relative(root, preview_path)
         except (FactoryError, KeyError, OSError, TypeError, ValueError) as exc:
             record["status"] = "failed"
             record["error"] = str(exc)

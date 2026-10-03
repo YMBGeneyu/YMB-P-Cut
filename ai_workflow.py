@@ -199,7 +199,7 @@ def _load_clips(product: Path, brief: dict[str, Any]) -> tuple[list[dict[str, An
         transcript = _read(transcript_path)
         if not isinstance(transcript, list):
             raise AIError(f"逐字稿必須是陣列：{transcript_path}")
-        hashes[source["id"]] = _canonical_hash(transcript)
+        identities: list[dict[str, Any]] = []
         last_end = -1.0
         for index, segment in enumerate(transcript):
             if not isinstance(segment, dict):
@@ -212,12 +212,19 @@ def _load_clips(product: Path, brief: dict[str, Any]) -> tuple[list[dict[str, An
             if not math.isfinite(start) or not math.isfinite(end) or start < 0 or end <= start or start < last_end or not text:
                 raise AIError(f"逐字稿 {transcript_path} 第 {index + 1} 筆時間或文字無效")
             last_end = end
+            identities.append({"start": round(start, 3), "end": round(end, 3), "text": text})
             clips.append({
                 "id": f"{source['id']}-C{index + 1:04d}", "source_id": source["id"], "source_file": source["file"],
                 "transcript_file": source["transcript_file"], "segment_index": index, "start": round(start, 3),
                 "end": round(end, 3), "duration": round(end - start, 3), "text": text,
                 "context_before": "", "context_after": "",
             })
+        # Approval flags and other review metadata must not invalidate semantic
+        # caches or sibling drafts. The source mapping and spoken identity do.
+        hashes[source["id"]] = _canonical_hash({
+            "source_id": source["id"], "source_file": source["file"],
+            "transcript_file": source["transcript_file"], "segments": identities,
+        })
     by_source: dict[str, list[dict[str, Any]]] = {}
     for clip in clips:
         by_source.setdefault(clip["source_id"], []).append(clip)
@@ -511,21 +518,50 @@ def approve_draft(product: Path, draft_path: Path, selected_ids: list[str]) -> P
     if hashes != draft.get("source_hashes"):
         raise AIError("逐字稿已修改，AI 草稿 snapshot 已失效；請重新規劃")
     clip_map = {clip["id"]: clip for clip in clips}
+    draft_clips = draft.get("clips")
+    if not isinstance(draft_clips, list) or any(not isinstance(item, dict) for item in draft_clips):
+        raise AIError("AI 草稿 clips 格式錯誤")
+    draft_clip_map: dict[str, dict[str, Any]] = {}
+    identity_fields = ("source_id", "source_file", "transcript_file", "segment_index", "start", "end", "duration", "text")
+    for item in draft_clips:
+        clip_id = item.get("id")
+        if not isinstance(clip_id, str) or not clip_id or clip_id in draft_clip_map or clip_id not in clip_map:
+            raise AIError("AI 草稿 clips 含重複、未知或無效 ID")
+        if any(item.get(field) != clip_map[clip_id].get(field) for field in identity_fields):
+            raise AIError("AI 草稿 clip 內容與來源 snapshot 不一致")
+        draft_clip_map[clip_id] = item
     version_map = {version.get("id"): version for version in draft["versions"] if isinstance(version, dict)}
+    if len(version_map) != len(draft["versions"]):
+        raise AIError("AI 草稿 versions 含無效或重複 ID")
     if len(set(selected_ids)) != len(selected_ids) or any(version_id not in version_map for version_id in selected_ids):
         raise AIError("selected_ids 含重複或未知版本")
     chosen = [version_map[version_id] for version_id in selected_ids]
     used: set[str] = set()
     plan_versions: list[dict[str, Any]] = []
+    batch_id = uuid.uuid4().hex
+    date_id = datetime.now().strftime("%Y%m%d")
+    valid_claim_ids = {f"C{index + 1:03d}" for index, _claim in enumerate(brief["approved_claims"])}
     for number, version in enumerate(chosen, 1):
-        ids = [version["hook_clip_id"], *version["body_clip_ids"]]
-        if any(clip_id not in clip_map for clip_id in ids):
+        hook = version.get("hook_clip_id")
+        body = version.get("body_clip_ids")
+        claims = version.get("claim_ids")
+        if not isinstance(hook, str) or not isinstance(body, list) or any(not isinstance(item, str) for item in body):
+            raise AIError("AI 草稿版本 clip ID 格式錯誤")
+        if not isinstance(claims, list) or any(not isinstance(item, str) or item not in valid_claim_ids for item in claims):
+            raise AIError("AI 草稿版本 claim_ids 無效")
+        if any(not isinstance(version.get(field), str) or not version[field].strip() for field in ("core_theme_id", "hypothesis", "reason")):
+            raise AIError("AI 草稿版本缺少有效文字欄位")
+        ids = [hook, *body]
+        if len(set(ids)) != len(ids) or any(clip_id not in clip_map or clip_id not in draft_clip_map for clip_id in ids):
             raise AIError("草稿引用的片段已不存在")
+        duration = round(sum(clip_map[clip_id]["duration"] for clip_id in ids), 3)
+        if version.get("content_seconds") != duration:
+            raise AIError("AI 草稿版本片長資料不一致")
         used.update(ids)
         sequence = [{key: clip_map[clip_id][key] for key in ("source_id", "source_file", "transcript_file", "start", "end", "duration", "text")} for clip_id in ids]
         plan_versions.append({
-            "video_id": f"{brief['product_id']}-{number:03d}", "hook": clip_map[ids[0]]["text"], "sequence": sequence,
-            "content_seconds": round(sum(item["duration"] for item in sequence), 3), "target_seconds": brief["target_seconds"],
+            "video_id": f"{brief['product_id']}-{date_id}-{batch_id}-{number:03d}", "hook": clip_map[ids[0]]["text"], "sequence": sequence,
+            "content_seconds": duration, "target_seconds": brief["target_seconds"],
             "cta": brief["cta"], "status": "planned", "ai": {key: version.get(key) for key in ("id", "core_theme_id", "hypothesis", "claim_ids", "reason")},
         })
     # Validate all mutations first, then approve exactly the transcript records referenced by selected versions.

@@ -4,7 +4,8 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
+from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parents[1]
 SPEC = importlib.util.spec_from_file_location("video_factory_gui", ROOT / "gui.py")
@@ -17,6 +18,25 @@ def valid_values():
 
 
 class GuiHelperTests(unittest.TestCase):
+    def test_retranscribe_requires_confirmation_and_scoped_ids(self):
+        fake=SimpleNamespace(_busy=lambda:False, sources=Mock(), product=Path("/tmp/product"), _refresh_sources=Mock())
+        fake._run=lambda label,work,done: done(work())
+        with patch.object(gui,"selected_source_ids",return_value=["s1"]), patch.object(gui.messagebox,"askokcancel",return_value=True), patch.object(gui.factory,"transcribe") as transcribe:
+            gui.VideoFactoryApp._retranscribe(fake)
+        transcribe.assert_called_once_with(Path("/tmp/product"),source_ids=["s1"],force=True)
+
+    def test_preview_uses_selected_source_midpoint_without_ai(self):
+        fake=SimpleNamespace(_busy=lambda:False,
+            _version=lambda:{"hook_clip_id":"clip1"},
+            draft={"clips":[{"id":"clip1","source_file":"media/a.mp4","start":20,"end":28}]},
+            product=Path("/tmp/product"), _open_path=Mock())
+        def run(label, work, done): done(work())
+        fake._run=run
+        with patch.object(gui.factory,"preview_frame",return_value=Path("/tmp/preview.jpg")) as preview:
+            gui.VideoFactoryApp._preview_layout(fake)
+        preview.assert_called_once_with(Path("/tmp/product"),"media/a.mp4",24.0)
+        fake._open_path.assert_called_once_with(Path("/tmp/preview.jpg"))
+
     def test_validate_brief_excludes_secrets_and_cloud_consent(self):
         values=valid_values()|{"api_key":"sk-secret","allow_cloud":True,"include_images":True}
         brief=gui.validate_brief(values)

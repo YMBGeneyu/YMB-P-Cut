@@ -162,8 +162,9 @@ class VideoFactoryApp(tk.Tk):
         ttk.Button(buttons, text="匯入影片…", command=self._import_files).pack(side="left")
         ttk.Button(buttons, text="匯入資料夾…", command=self._import_folder).pack(side="left", padx=6)
         ttk.Button(buttons, text="本機轉錄", command=self._transcribe).pack(side="left")
+        ttk.Button(buttons, text="重新轉錄選取來源", command=self._retranscribe).pack(side="left",padx=4)
         ttk.Button(buttons, text="修正字幕…", command=self._edit_transcript).pack(side="left",padx=6)
-        ttk.Label(buttons, text="在表格中多選，作為本次可送 AI 的範圍").pack(side="left", padx=16)
+        ttk.Label(self.media_tab, text="在表格中多選，作為本次可送 AI 的範圍").pack(anchor="w",pady=(0,6))
         self.sources = ttk.Treeview(self.media_tab, columns=("source_id","file","state"), show="headings", selectmode="extended")
         for col, label, width in (("source_id","來源 ID",180),("file","影片",620),("state","逐字稿",120)):
             self.sources.heading(col,text=label); self.sources.column(col,width=width,anchor="w")
@@ -183,7 +184,7 @@ class VideoFactoryApp(tk.Tk):
         text_frame=ttk.Frame(self.brief_tab); text_frame.pack(fill="both",expand=True,pady=8)
         ttk.Label(text_frame,text="核准說法（每行一項）").grid(row=0,column=0,sticky="w")
         ttk.Label(text_frame,text="禁用說法（每行一項）").grid(row=0,column=1,sticky="w")
-        self.approved_text=tk.Text(text_frame,height=7,wrap="word"); self.forbidden_text=tk.Text(text_frame,height=7,wrap="word")
+        self.approved_text=tk.Text(text_frame,height=7,width=36,wrap="word"); self.forbidden_text=tk.Text(text_frame,height=7,width=36,wrap="word")
         self.approved_text.grid(row=1,column=0,sticky="nsew",padx=(0,4)); self.forbidden_text.grid(row=1,column=1,sticky="nsew",padx=(4,0))
         text_frame.columnconfigure(0,weight=1); text_frame.columnconfigure(1,weight=1); text_frame.rowconfigure(1,weight=1)
         ttk.Button(self.brief_tab,text="儲存需求",command=self._save_brief).pack(anchor="e")
@@ -214,7 +215,9 @@ class VideoFactoryApp(tk.Tk):
         actions=ttk.Frame(self.output_tab); actions.pack(fill="x",pady=(0,8))
         ttk.Button(actions,text="查看細節",command=self._details).pack(side="left")
         ttk.Button(actions,text="開啟原片",command=self._open_source).pack(side="left",padx=6)
+        ttk.Button(actions,text="構圖預覽",command=self._preview_layout).pack(side="left",padx=4)
         ttk.Button(actions,text="核准選中並渲染",command=self._approve_render).pack(side="left")
+        actions=ttk.Frame(self.output_tab); actions.pack(fill="x",pady=(0,8))
         ttk.Button(actions,text="重新開啟草稿…",command=self._open_draft).pack(side="left",padx=6)
         ttk.Button(actions,text="重新輸出已核准計畫…",command=self._rerender_plan).pack(side="left")
         ttk.Button(actions,text="開啟成品資料夾",command=lambda:self._open_path(operator.latest_render_directory(self.product))).pack(side="right")
@@ -223,7 +226,7 @@ class VideoFactoryApp(tk.Tk):
         for col,label,width in (("video_id","影片 ID",130),("core_theme","核心主題",170),("hypothesis","測試假設",260),("hook","Hook",330),("seconds","秒數",70)):
             self.versions.heading(col,text=label); self.versions.column(col,width=width,anchor="w")
         self.versions.pack(fill="both",expand=True)
-        ttk.Label(self.output_tab,text="成片保留原片聲音，可選配樂並自動加入字幕；目前統一輸出 1080×1920 MP4。本版本不提供 AI 配音。",wraplength=950).pack(anchor="w",pady=(8,0))
+        ttk.Label(self.output_tab,text="模糊背景＋完整主畫面；構圖預覽僅顯示開頭片段，不含字幕。成片保留原聲，可選配樂並加入字幕；目前統一輸出 1080×1920 MP4。本版本不提供 AI 配音。",wraplength=950).pack(anchor="w",pady=(8,0))
 
     def _post(self, fn: Callable[[],None]) -> None: self.ui_queue.put(fn)
     def _busy(self) -> bool: return bool(self.worker and self.worker.is_alive())
@@ -285,6 +288,19 @@ class VideoFactoryApp(tk.Tk):
         self._run("正在匯入影片…",work,lambda _r:self._refresh_sources())
     def _transcribe(self) -> None:
         product=self.product; self._run("本機轉錄中（資料不會上傳）…",lambda:factory.transcribe(product),lambda _r:self._refresh_sources())
+    def _retranscribe(self) -> None:
+        if self._busy():
+            messagebox.showinfo("工作進行中", "請先等待目前工作完成。")
+            return
+        ids=selected_source_ids(self.sources)
+        if not ids:
+            messagebox.showinfo("未選取", "請選擇要重新轉錄的來源。")
+            return
+        if not messagebox.askokcancel("重新轉錄", "將重新產生詞級時間碼並切成最長8秒片段。成功後先備份舊逐字稿，再替換為未核准的新逐字稿；相關舊草稿可能失效，需要重新規劃。原片不會修改。",parent=self):
+            return
+        product=self.product
+        self._run("重新轉錄選取來源…",lambda:factory.transcribe(product,source_ids=ids,force=True),lambda _:self._refresh_sources())
+
     def _edit_transcript(self) -> None:
         if self._busy(): messagebox.showinfo("工作進行中","工作完成前不能修正字幕。"); return
         selected=self.sources.selection()
@@ -427,6 +443,26 @@ class VideoFactoryApp(tk.Tk):
         if isinstance(seq,list) and seq:
             rel=seq[0].get("source_file")
             if rel:self._open_path(self.product/rel)
+    def _preview_layout(self) -> None:
+        if self._busy():
+            messagebox.showinfo("工作進行中", "請先等待目前工作完成。")
+            return
+        item=self._version()
+        if not item:
+            messagebox.showinfo("未選取", "請選一個腳本，預覽開頭片段的直式構圖。")
+            return
+        clips={str(c.get("id")):c for c in self.draft.get("clips",[]) if isinstance(c,dict)}
+        clip=clips.get(str(item.get("hook_clip_id")))
+        if clip is None:
+            messagebox.showerror("無法預覽", "草稿缺少來源片段。")
+            return
+        product=self.product
+        source_file=str(clip["source_file"])
+        second=(float(clip["start"])+float(clip["end"]))/2
+        self._run("產生模糊背景構圖預覽（不呼叫 AI）…",
+                  lambda:factory.preview_frame(product,source_file,second),
+                  lambda path:self._open_path(Path(path)))
+
     def _approve_render(self) -> None:
         if self._busy(): messagebox.showinfo("工作進行中","請先等待或取消目前工作。"); return
         if not self.draft_path: messagebox.showinfo("沒有草稿","請先完成 AI 規劃。"); return

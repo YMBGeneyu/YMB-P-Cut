@@ -26,6 +26,9 @@ from typing import Any
 
 CTA_SECONDS = 3.0
 MINIMUM_FILL_RATIO = 0.70
+OUTPUT_FPS = 30
+OUTPUT_SAMPLE_RATE = 48000
+PREVIEW_KEEP_COUNT = 20
 VIDEO_EXTENSIONS = {".mp4", ".mov", ".m4v", ".mkv", ".webm"}
 CLAUSE_ENDINGS = ("。", "！", "？", "!", "?", ";", "；", ",", "，", ":", "：")
 
@@ -215,12 +218,10 @@ def _whisper_transcript_segments(raw_segments: list[Any]) -> list[dict[str, Any]
             except (KeyError, TypeError, ValueError):
                 continue
             if math.isfinite(start) and math.isfinite(end) and start >= 0 and end > start and text:
-                if end - start > 8.0:
-                    raise FactoryError(
-                        "逐字稿片段超過 8 秒但缺少 word timestamps；請重新產生詞級時間碼，"
-                        "工具不會猜測或捏造文字時間"
-                    )
-                flattened_words.append({"start": start, "end": end, "word": text, "indivisible": True})
+                flattened_words.append({
+                    "start": start, "end": end, "word": text, "indivisible": True,
+                    "needs_review": end - start > 8.0,
+                })
             continue
         for word in words:
             if not isinstance(word, dict):
@@ -253,8 +254,18 @@ def _whisper_transcript_segments(raw_segments: list[Any]) -> list[dict[str, Any]
     for index, word in enumerate(flattened_words):
         if word.get("indivisible"):
             finish_pending()
-            pending.append(word)
-            finish_pending()
+            if word.get("needs_review"):
+                chunks.append({
+                    "start": round(float(word["start"]), 3),
+                    "end": round(float(word["end"]), 3),
+                    "text": str(word["word"]).strip(),
+                    "approved": False,
+                    "needs_review": True,
+                    "review_reason": "片段超過 8 秒且缺少 word timestamps；需重新轉錄，未推測文字內部時間",
+                })
+            else:
+                pending.append(word)
+                finish_pending()
             continue
         # Cut before adding the next complete word when it would push this
         # review unit past eight seconds.  Word timestamp boundaries are never
@@ -287,7 +298,7 @@ def _whisper_transcript_segments(raw_segments: list[Any]) -> list[dict[str, Any]
     return chunks
 
 
-def transcribe(root: Path, source_ids: list[str] | None = None, force: bool = False) -> None:
+def transcribe(root: Path, source_ids: list[str] | None = None, force: bool = False) -> dict[str, Any]:
     _load_config(root)
     sources = _load_sources(root, require_media=True)
     if not sources:
@@ -306,49 +317,53 @@ def transcribe(root: Path, source_ids: list[str] | None = None, force: bool = Fa
     model_argument = str(whisper_model) if whisper_model.is_file() else "base"
     child_environment = dict(os.environ)
     child_environment["PATH"] = str(Path(ffmpeg).resolve().parent) + os.pathsep + child_environment.get("PATH", "")
-    completed = 0
-    skipped = 0
+    report: dict[str, Any] = {"completed": [], "skipped": [], "failed": [], "needs_review": []}
     for source in sources:
         destination = _inside(root, source["transcript_file"], "transcript_file")
         if destination.exists() and not force:
             print(f"略過 {source['id']}：逐字稿已存在（不覆蓋）")
-            skipped += 1
+            report["skipped"].append(source["id"])
             continue
-        media = _inside(root, source["file"], "來源影片", must_exist=True)
-        with tempfile.TemporaryDirectory(prefix="video-factory-whisper-") as temporary:
-            command = [
-                whisper,
-                str(media),
-                "--language", "Chinese",
-                "--model", model_argument,
-                "--model_dir", str(Path(__file__).resolve().parent / "models"),
-                "--device", "cpu",
-                "--fp16", "False",
-                "--output_format", "json",
-                "--word_timestamps", "True",
-                "--output_dir", temporary,
-            ]
-            print(f"本機轉錄：{source['id']}")
-            result = subprocess.run(command, capture_output=True, text=True, env=child_environment)
-            if result.returncode != 0:
-                detail = (result.stderr or result.stdout).strip()[-1500:]
-                raise FactoryError(f"whisper 轉錄 {source['id']} 失敗：\n{detail}")
-            produced = Path(temporary) / f"{media.stem}.json"
-            raw = _read_json(produced)
-            segments = raw.get("segments") if isinstance(raw, dict) else None
-            if not isinstance(segments, list):
-                raise FactoryError(f"whisper 沒有為 {source['id']} 產生 segments")
-            transcript = _whisper_transcript_segments(segments)
-            if not transcript:
-                raise FactoryError(f"whisper 未在 {source['id']} 產生可用逐字稿")
-            if destination.exists():
-                backup_dir = root / "transcripts" / "backups"
-                backup_dir.mkdir(parents=True, exist_ok=True)
-                backup = backup_dir / f"{destination.stem}-{uuid.uuid4().hex}.json"
-                shutil.copy2(destination, backup)
-            _write_json(destination, transcript)
-            completed += 1
-    print(f"轉錄完成 {completed} 支，略過 {skipped} 支。新片段皆為 approved: false，請人工核准後再規劃。")
+        try:
+            media = _inside(root, source["file"], "來源影片", must_exist=True)
+            with tempfile.TemporaryDirectory(prefix="video-factory-whisper-") as temporary:
+                command = [
+                    whisper, str(media), "--language", "Chinese", "--model", model_argument,
+                    "--model_dir", str(Path(__file__).resolve().parent / "models"), "--device", "cpu",
+                    "--fp16", "False", "--output_format", "json", "--word_timestamps", "True",
+                    "--output_dir", temporary,
+                ]
+                print(f"本機轉錄：{source['id']}")
+                result = subprocess.run(command, capture_output=True, text=True, env=child_environment)
+                if result.returncode != 0:
+                    detail = (result.stderr or result.stdout).strip()[-1500:]
+                    raise FactoryError(f"whisper 轉錄失敗：{detail}")
+                produced = Path(temporary) / f"{media.stem}.json"
+                raw = _read_json(produced)
+                segments = raw.get("segments") if isinstance(raw, dict) else None
+                if not isinstance(segments, list):
+                    raise FactoryError("whisper 沒有產生 segments")
+                transcript = _whisper_transcript_segments(segments)
+                if not transcript:
+                    raise FactoryError("whisper 未產生可用逐字稿")
+                if destination.exists():
+                    backup_dir = root / "transcripts" / "backups"
+                    backup_dir.mkdir(parents=True, exist_ok=True)
+                    backup = backup_dir / f"{destination.stem}-{uuid.uuid4().hex}.json"
+                    shutil.copy2(destination, backup)
+                _write_json(destination, transcript)
+                report["completed"].append(source["id"])
+                review_count = sum(item.get("needs_review") is True for item in transcript if isinstance(item, dict))
+                if review_count:
+                    report["needs_review"].append({"source_id": source["id"], "count": review_count})
+        except (FactoryError, OSError, ValueError, TypeError) as exc:
+            report["failed"].append({"source_id": source["id"], "error": str(exc)})
+            print(f"轉錄失敗：{source['id']}：{exc}", file=sys.stderr)
+    print(
+        f"轉錄完成 {len(report['completed'])} 支，略過 {len(report['skipped'])} 支，"
+        f"失敗 {len(report['failed'])} 支。新片段皆為 approved: false，請人工核准後再規劃。"
+    )
+    return report
 
 
 def _probe_duration(ffprobe: str, media: Path) -> float:
@@ -384,6 +399,8 @@ def _approved_candidates(root: Path, sources: list[dict[str, Any]], keywords: li
         for number, segment in enumerate(transcript, 1):
             if not isinstance(segment, dict):
                 raise FactoryError(f"逐字稿 {transcript_path} 第 {number} 筆不是 object")
+            if segment.get("needs_review") is True:
+                continue
             if segment.get("approved") is not True:
                 continue
             try:
@@ -593,18 +610,25 @@ def _ffmpeg_missing_glyphs(stderr: str) -> bool:
     )
 
 
-def _layout_filters(input_label: str, prefix: str, output_label: str) -> list[str]:
-    """Build the shared 9:16 blurred-background/full-frame layout."""
+def _layout_filters(input_label: str, prefix: str, output_label: str, layout: str = "blur_fit") -> list[str]:
+    """Build a shared 9:16 layout for preview and final rendering."""
+    if layout == "center_crop":
+        return [
+            f"{input_label}setpts=PTS-STARTPTS,scale=1080:1920:force_original_aspect_ratio=increase,"
+            f"crop=1080:1920,fps={OUTPUT_FPS},format=yuv420p{output_label}"
+        ]
+    if layout != "blur_fit":
+        raise FactoryError("layout 必須是 blur_fit 或 center_crop")
     return [
         f"{input_label}setpts=PTS-STARTPTS,split=2[{prefix}bgsrc][{prefix}fgsrc]",
-        f"[{prefix}bgsrc]scale=1080:1920:force_original_aspect_ratio=increase,"
-        f"crop=1080:1920,gblur=sigma=30[{prefix}bg]",
+        f"[{prefix}bgsrc]scale=270:480:force_original_aspect_ratio=increase,"
+        f"crop=270:480,gblur=sigma=12,scale=1080:1920[{prefix}bg]",
         f"[{prefix}fgsrc]scale=1080:1920:force_original_aspect_ratio=decrease[{prefix}fg]",
-        f"[{prefix}bg][{prefix}fg]overlay=(W-w)/2:(H-h)/2,fps=30,format=yuv420p{output_label}",
+        f"[{prefix}bg][{prefix}fg]overlay=(W-w)/2:(H-h)/2,fps={OUTPUT_FPS},format=yuv420p{output_label}",
     ]
 
 
-def preview_frame(root: Path, source_file: str, second: float) -> Path:
+def preview_frame(root: Path, source_file: str, second: float, layout: str = "blur_fit") -> Path:
     """Render one review frame with exactly the same layout as final output."""
     root = Path(root).expanduser().resolve()
     media = _inside(root, source_file, "source_file", must_exist=True)
@@ -622,7 +646,7 @@ def preview_frame(root: Path, source_file: str, second: float) -> Path:
     previews = root / "previews"
     previews.mkdir(parents=True, exist_ok=True)
     destination = previews / f"preview-{uuid.uuid4().hex}.jpg"
-    filters = _layout_filters("[0:v]", "preview", "[vout]")
+    filters = _layout_filters("[0:v]", "preview", "[vout]", layout)
     command = [
         ffmpeg, "-hide_banner", "-nostdin", "-y", "-filter_complex_threads", "1",
         "-ss", f"{position:.3f}", "-i", str(media),
@@ -633,6 +657,9 @@ def preview_frame(root: Path, source_file: str, second: float) -> Path:
         destination.unlink(missing_ok=True)
         detail = (result.stderr or result.stdout).strip()[-1200:]
         raise FactoryError(f"preview 產生失敗：{detail}")
+    old_previews = sorted(previews.glob("preview-*.jpg"), key=lambda path: path.stat().st_mtime, reverse=True)
+    for old in old_previews[PREVIEW_KEEP_COUNT:]:
+        old.unlink(missing_ok=True)
     return destination
 
 
@@ -654,6 +681,8 @@ def _approved_keys(root: Path, sources: list[dict[str, Any]]) -> set[tuple[str, 
         for number, segment in enumerate(transcript, 1):
             if not isinstance(segment, dict):
                 raise FactoryError(f"逐字稿 {transcript_path} 第 {number} 筆不是 object")
+            if segment.get("needs_review") is True:
+                continue
             if segment.get("approved") is not True:
                 continue
             try:
@@ -702,6 +731,9 @@ def render(root: Path, selected_plan: str | None) -> Path:
         font_name = font_path.stem if font_path else "Arial"
     music_file = settings.get("music_file")
     music_path = _inside(root, music_file, "music_file", True) if music_file else None
+    layout = settings.get("layout", "blur_fit")
+    if layout not in {"blur_fit", "center_crop"}:
+        raise FactoryError("計畫中的 layout 必須是 blur_fit 或 center_crop")
     try:
         music_volume = float(settings.get("music_volume", 0.10))
     except (TypeError, ValueError) as exc:
@@ -721,6 +753,11 @@ def render(root: Path, selected_plan: str | None) -> Path:
             "container": "mp4",
             "video": {"codec": "h264", "width": 1080, "height": 1920, "pixel_format": "yuv420p", "fps": 30},
             "audio": {"codec": "aac", "sample_rate_hz": 48000, "channels": 2, "bitrate": "192k"},
+            "audio_processing": {
+                "per_clip_loudness": "EBU R128 single-pass I=-16 LUFS, TP=-1.5 dBTP, LRA=11",
+                "audio_cut_fades_seconds_max": 0.01,
+                "music_mix": "configured volume, peak limiter 0.95",
+            },
             "subtitle_layout": {
                 "format": "ASS burned-in",
                 "content_alignment": "bottom-center",
@@ -729,6 +766,7 @@ def render(root: Path, selected_plan: str | None) -> Path:
                 "cta_margins_px": {"left": 140, "right": 140, "top": 260},
                 "scope": "generic 9:16 safe margins; platform overlays vary",
             },
+            "layout": layout,
         },
         "videos": [],
         "note": "來源影片未修改；Logo 尚未納入此最小版本。",
@@ -740,10 +778,13 @@ def render(root: Path, selected_plan: str | None) -> Path:
         version_object = version if isinstance(version, dict) else {}
         record = {
             "video_id": version_object.get("video_id"),
+            "export_id": f"{run_id}-{render_number:03d}",
+            "ai": version_object.get("ai"),
             "status": "rendering",
             "hook": version_object.get("hook"),
             "cta": version_object.get("cta"),
             "sequence": version_object.get("sequence"),
+            "timeline": None,
             "actual_seconds": None,
             "output_file": None,
             "preview_file": None,
@@ -802,14 +843,36 @@ def render(root: Path, selected_plan: str | None) -> Path:
                 normalized = dict(item)
                 normalized["start"] = round(start, 3)
                 normalized["end"] = round(end, 3)
-                normalized["duration"] = round(end - start, 3)
+                source_duration = end - start
+                normalized["source_duration"] = round(source_duration, 6)
                 normalized_sequence.append(normalized)
+            cumulative_source = 0.0
+            previous_end_frame = 0
+            for normalized in normalized_sequence:
+                cumulative_source += float(normalized["source_duration"])
+                ideal_end_frame = int(math.floor(cumulative_source * OUTPUT_FPS + 0.5))
+                # An individually selected non-empty clip must remain visible.
+                # If several sub-frame clips are present this can move the final
+                # timeline past the rounded aggregate, which is unavoidable
+                # without dropping a selected clip entirely.
+                end_frame = max(previous_end_frame + 1, ideal_end_frame)
+                frame_count = end_frame - previous_end_frame
+                normalized["frame_count"] = frame_count
+                normalized["sample_count"] = frame_count * (OUTPUT_SAMPLE_RATE // OUTPUT_FPS)
+                normalized["timeline_start"] = round(previous_end_frame / OUTPUT_FPS, 6)
+                normalized["timeline_end"] = round(end_frame / OUTPUT_FPS, 6)
+                normalized["duration"] = round(frame_count / OUTPUT_FPS, 6)
+                previous_end_frame = end_frame
             sequence = normalized_sequence
-            record["sequence"] = sequence
+            record["sequence"] = [
+                {**original, "duration": normalized["duration"]}
+                for original, normalized in zip(version["sequence"], sequence)
+            ]
+            record["timeline"] = sequence
             record["actual_seconds"] = round(sum(float(item["duration"]) for item in sequence), 3)
             safe_id = re.sub(r"[^A-Za-z0-9._-]+", "-", video_id).strip("-._")[:60] or "video"
             id_hash = hashlib.sha256(video_id.encode("utf-8")).hexdigest()[:12]
-            safe_filename = f"{render_number:03d}-{safe_id}-{id_hash}-{run_id}"
+            safe_filename = f"{safe_id}-{id_hash}-{run_id}-{render_number:03d}"
             ass_path = output_dir / f"{safe_filename}.ass"
             _write_ass(ass_path, sequence, str(version.get("cta", "")), font_name)
             # libavfilter's nested quoting cannot represent every macOS path
@@ -830,7 +893,7 @@ def render(root: Path, selected_plan: str | None) -> Path:
                 for media, item in zip(media_paths, sequence):
                     command.extend([
                         "-ss", f"{float(item['start']):.3f}",
-                        "-t", f"{float(item['duration']):.3f}",
+                        "-t", f"{float(item['source_duration']):.6f}",
                         "-i", str(media),
                     ])
                 if music_path:
@@ -839,15 +902,29 @@ def render(root: Path, selected_plan: str | None) -> Path:
                 video_labels = []
                 audio_labels = []
                 for index, item in enumerate(sequence):
-                    filters.extend(_layout_filters(f"[{index}:v]", f"clip{index}", f"[v{index}]"))
+                    effective_duration = float(item["duration"])
+                    fade_duration = min(0.01, effective_duration / 4)
+                    fade_out_start = max(0.0, effective_duration - fade_duration)
+                    filters.extend(_layout_filters(f"[{index}:v]", f"clip{index}", f"[vbase{index}]", layout))
+                    filters.append(
+                        f"[vbase{index}]tpad=stop_mode=clone:stop_duration={effective_duration:.6f},"
+                        f"trim=end_frame={item['frame_count']},setpts=PTS-STARTPTS[v{index}]"
+                    )
                     if media_has_audio[index]:
                         filters.append(
                             f"[{index}:a]asetpts=PTS-STARTPTS,"
-                            f"aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo[a{index}]"
+                            f"aresample={OUTPUT_SAMPLE_RATE},aformat=sample_fmts=fltp:channel_layouts=stereo,"
+                            "loudnorm=I=-16:TP=-1.5:LRA=11,"
+                            f"aresample={OUTPUT_SAMPLE_RATE},aformat=sample_fmts=fltp:channel_layouts=stereo,"
+                            f"apad,atrim=end_sample={item['sample_count']},asetpts=PTS-STARTPTS,"
+                            f"afade=t=in:st=0:d={fade_duration:.6f},"
+                            f"afade=t=out:st={fade_out_start:.6f}:d={fade_duration:.6f}[a{index}]"
                         )
                     else:
-                        duration = float(item["duration"])
-                        filters.append(f"anullsrc=r=48000:cl=stereo,atrim=duration={duration}[a{index}]")
+                        filters.append(
+                            f"anullsrc=r={OUTPUT_SAMPLE_RATE}:cl=stereo,"
+                            f"atrim=end_sample={item['sample_count']},asetpts=PTS-STARTPTS[a{index}]"
+                        )
                     video_labels.append(f"[v{index}]")
                     audio_labels.append(f"[a{index}]")
                 filters.append("".join(sum(zip(video_labels, audio_labels), ())) + f"concat=n={len(sequence)}:v=1:a=1[vcat][acat]")
@@ -868,7 +945,7 @@ def render(root: Path, selected_plan: str | None) -> Path:
                     "-map", "[vout]", "-map", audio_map,
                     "-c:v", "libx264", "-threads", "2", "-preset", "medium", "-crf", "20",
                     "-pix_fmt", "yuv420p", "-r", "30",
-                    "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart",
+                    "-c:a", "aac", "-ar", str(OUTPUT_SAMPLE_RATE), "-ac", "2", "-b:a", "192k", "-movflags", "+faststart",
                     str(output_path),
                 ])
                 print(f"渲染：{version['video_id']}")

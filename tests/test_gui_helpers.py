@@ -18,8 +18,13 @@ def valid_values():
 
 
 class GuiHelperTests(unittest.TestCase):
+    def test_layout_choice_persists_as_enum(self):
+        values=valid_values()|{"layout":"中央裁切滿版"}
+        self.assertEqual(gui.validate_brief(values)["layout"],"center_crop")
+        with self.assertRaises(ValueError): gui.validate_brief(valid_values()|{"layout":"tracking"})
+
     def test_retranscribe_requires_confirmation_and_scoped_ids(self):
-        fake=SimpleNamespace(_busy=lambda:False, sources=Mock(), product=Path("/tmp/product"), _refresh_sources=Mock())
+        fake=SimpleNamespace(_busy=lambda:False, sources=Mock(), product=Path("/tmp/product"), _refresh_sources=Mock(),_transcribe_done=Mock())
         fake._run=lambda label,work,done: done(work())
         with patch.object(gui,"selected_source_ids",return_value=["s1"]), patch.object(gui.messagebox,"askokcancel",return_value=True), patch.object(gui.factory,"transcribe") as transcribe:
             gui.VideoFactoryApp._retranscribe(fake)
@@ -34,7 +39,7 @@ class GuiHelperTests(unittest.TestCase):
         fake._run=run
         with patch.object(gui.factory,"preview_frame",return_value=Path("/tmp/preview.jpg")) as preview:
             gui.VideoFactoryApp._preview_layout(fake)
-        preview.assert_called_once_with(Path("/tmp/product"),"media/a.mp4",24.0)
+        preview.assert_called_once_with(Path("/tmp/product"),"media/a.mp4",24.0,layout="blur_fit")
         fake._open_path.assert_called_once_with(Path("/tmp/preview.jpg"))
 
     def test_validate_brief_excludes_secrets_and_cloud_consent(self):

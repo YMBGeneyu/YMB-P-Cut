@@ -19,6 +19,7 @@ from tkinter import filedialog, messagebox, simpledialog, ttk
 APP_DIR = Path(__file__).resolve().parent
 PRODUCTS_DIR = APP_DIR / "products"
 DEFAULT_PRODUCT = PRODUCTS_DIR / "first-product"
+LAYOUTS = {"模糊背景＋完整畫面":"blur_fit", "中央裁切滿版":"center_crop"}
 PRODUCT_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
 
 
@@ -60,7 +61,10 @@ def validate_brief(values: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("秒數須介於 8 到 180。")
     if not 1 <= count <= 300:
         raise ValueError("數量須介於 1 到 300。")
+    layout=LAYOUTS.get(str(values.get("layout","blur_fit")),str(values.get("layout","blur_fit")))
+    if layout not in LAYOUTS.values(): raise ValueError("請選擇有效構圖方式。")
     brief.update({
+        "layout": layout,
         "target_seconds": seconds,
         "count": count,
         "approved_claims": clean_lines(str(values.get("approved_claims", ""))),
@@ -180,6 +184,10 @@ class VideoFactoryApp(tk.Tk):
             ttk.Entry(form,textvariable=var,width=72).grid(row=row,column=1,sticky="ew",padx=8,pady=3)
             if key=="music_file": ttk.Button(form,text="選擇配樂…",command=self._choose_music).grid(row=row,column=2,sticky="w")
         self.brief_vars["target_seconds"].set("30"); self.brief_vars["count"].set("10")
+        ttk.Label(form,text="直式構圖").grid(row=len(fields),column=0,sticky="w")
+        self.brief_vars["layout"]=tk.StringVar(value=next(iter(LAYOUTS)))
+        ttk.Combobox(form,textvariable=self.brief_vars["layout"],values=list(LAYOUTS),state="readonly").grid(row=len(fields),column=1,sticky="ew",padx=8)
+        ttk.Label(form,text="中央裁切可能裁掉側邊人物／產品；請先預覽。不是講者追蹤。",wraplength=600).grid(row=len(fields)+1,column=1,sticky="w")
         form.columnconfigure(1,weight=1)
         text_frame=ttk.Frame(self.brief_tab); text_frame.pack(fill="both",expand=True,pady=8)
         ttk.Label(text_frame,text="核准說法（每行一項）").grid(row=0,column=0,sticky="w")
@@ -226,7 +234,7 @@ class VideoFactoryApp(tk.Tk):
         for col,label,width in (("video_id","影片 ID",130),("core_theme","核心主題",170),("hypothesis","測試假設",260),("hook","Hook",330),("seconds","秒數",70)):
             self.versions.heading(col,text=label); self.versions.column(col,width=width,anchor="w")
         self.versions.pack(fill="both",expand=True)
-        ttk.Label(self.output_tab,text="模糊背景＋完整主畫面；構圖預覽僅顯示開頭片段，不含字幕。成片保留原聲，可選配樂並加入字幕；目前統一輸出 1080×1920 MP4。本版本不提供 AI 配音。",wraplength=950).pack(anchor="w",pady=(8,0))
+        ttk.Label(self.output_tab,text="可選模糊背景或中央裁切；構圖預覽僅顯示開頭片段，不含字幕。成片保留原聲，可選配樂並加入字幕；目前統一輸出 1080×1920 MP4。本版本不提供 AI 配音。",wraplength=950).pack(anchor="w",pady=(8,0))
 
     def _post(self, fn: Callable[[],None]) -> None: self.ui_queue.put(fn)
     def _busy(self) -> bool: return bool(self.worker and self.worker.is_alive())
@@ -275,7 +283,14 @@ class VideoFactoryApp(tk.Tk):
         except Exception: values=[]
         for source in values:
             transcript=self.product/str(source.get("transcript_file",""))
-            self.sources.insert("", "end", values=(source.get("id",""),source.get("file",""),"已完成" if transcript.is_file() else "待分析"))
+            state="待分析"
+            if transcript.is_file():
+                try:
+                    rows=operator.read_json(transcript)
+                    pending=sum(1 for row in rows if isinstance(row,dict) and row.get("needs_review") is True)
+                    state=f"{pending} 段需處理" if pending else "已完成"
+                except Exception: state="逐字稿損壞"
+            self.sources.insert("", "end", values=(source.get("id",""),source.get("file",""),state))
     def _import_files(self) -> None:
         values=filedialog.askopenfilenames(parent=self,title="選擇影片",filetypes=[("影片","*.mp4 *.mov *.m4v *.mkv *.webm")])
         if values: self._import_paths([Path(v) for v in values])
@@ -287,7 +302,18 @@ class VideoFactoryApp(tk.Tk):
         def work(): return [operator.import_media(product,p) for p in paths]
         self._run("正在匯入影片…",work,lambda _r:self._refresh_sources())
     def _transcribe(self) -> None:
-        product=self.product; self._run("本機轉錄中（資料不會上傳）…",lambda:factory.transcribe(product),lambda _r:self._refresh_sources())
+        product=self.product; self._run("本機轉錄中（資料不會上傳）…",lambda:factory.transcribe(product),self._transcribe_done)
+    def _transcribe_done(self, report) -> None:
+        self._refresh_sources()
+        if not isinstance(report,dict): return
+        failed=report.get("failed",[])
+        pending=sum(item.get("count",0) for item in report.get("needs_review",[]))
+        text=f"轉錄完成 {len(report.get('completed',[]))} 支；略過 {len(report.get('skipped',[]))} 支；失敗 {len(failed)} 支；{pending} 段需人工處理。\n標示需人工處理的片段不會提供給 AI。"
+        if failed:
+            text+="\n"+"\n".join(f"{item.get('source_id')}: {item.get('error')}" for item in failed)
+            messagebox.showwarning("轉錄部分完成",text,parent=self)
+        else: messagebox.showinfo("轉錄完成",text,parent=self)
+
     def _retranscribe(self) -> None:
         if self._busy():
             messagebox.showinfo("工作進行中", "請先等待目前工作完成。")
@@ -299,7 +325,7 @@ class VideoFactoryApp(tk.Tk):
         if not messagebox.askokcancel("重新轉錄", "將重新產生詞級時間碼並切成最長8秒片段。成功後先備份舊逐字稿，再替換為未核准的新逐字稿；相關舊草稿可能失效，需要重新規劃。原片不會修改。",parent=self):
             return
         product=self.product
-        self._run("重新轉錄選取來源…",lambda:factory.transcribe(product,source_ids=ids,force=True),lambda _:self._refresh_sources())
+        self._run("重新轉錄選取來源…",lambda:factory.transcribe(product,source_ids=ids,force=True),self._transcribe_done)
 
     def _edit_transcript(self) -> None:
         if self._busy(): messagebox.showinfo("工作進行中","工作完成前不能修正字幕。"); return
@@ -318,7 +344,7 @@ class VideoFactoryApp(tk.Tk):
         for col,label,width in (("time","時間",130),("approved","狀態",80),("text","字幕",600)):
             tree.heading(col,text=label); tree.column(col,width=width,anchor="w")
         for index,item in enumerate(transcript):
-            if isinstance(item,dict): tree.insert("","end",iid=str(index),values=(f"{item.get('start','')}–{item.get('end','')}s","已核准" if item.get("approved") is True else "未核准",item.get("text","")))
+            if isinstance(item,dict): tree.insert("","end",iid=str(index),values=(f"{item.get('start','')}–{item.get('end','')}s","需人工處理" if item.get("needs_review") else "已核准" if item.get("approved") is True else "未核准",item.get("text","")))
         tree.pack(fill="both",expand=True,padx=10,pady=10)
         def edit() -> None:
             chosen=tree.selection()
@@ -327,7 +353,7 @@ class VideoFactoryApp(tk.Tk):
             new=simpledialog.askstring("修正字幕","字幕文字：",initialvalue=old,parent=window)
             if new is None or not new.strip() or new.strip()==old:return
             transcript[index].setdefault("original_text",old); transcript[index]["text"]=new.strip(); transcript[index]["approved"]=False
-            operator.write_json(path,transcript); tree.set(chosen[0],"text",new.strip()); tree.set(chosen[0],"approved","未核准")
+            operator.write_json(path,transcript); tree.set(chosen[0],"text",new.strip()); tree.set(chosen[0],"approved","需人工處理" if transcript[index].get("needs_review") else "未核准")
         ttk.Button(window,text="修正選取字幕",command=edit).pack(pady=(0,10)); tree.bind("<Double-1>",lambda _event:edit())
 
     def _form_values(self) -> dict[str,Any]:
@@ -355,12 +381,13 @@ class VideoFactoryApp(tk.Tk):
         return brief
     def _load_brief(self) -> None:
         path=self.product/"brief.json"
-        for key,var in self.brief_vars.items(): var.set("30" if key=="target_seconds" else "10" if key=="count" else "")
+        for key,var in self.brief_vars.items(): var.set("30" if key=="target_seconds" else "10" if key=="count" else next(iter(LAYOUTS)) if key=="layout" else "")
         self.approved_text.delete("1.0","end"); self.forbidden_text.delete("1.0","end")
         if not path.is_file(): return
         try: brief=operator.read_json(path)
         except Exception: return
         for key,var in self.brief_vars.items(): var.set("" if brief.get(key) is None else str(brief.get(key,"")))
+        self.brief_vars["layout"].set(next((k for k,v in LAYOUTS.items() if v==brief.get("layout","blur_fit")),next(iter(LAYOUTS))))
         for widget,key in ((self.approved_text,"approved_claims"),(self.forbidden_text,"forbidden_claims")):
             widget.delete("1.0","end"); widget.insert("1.0","\n".join(brief.get(key,[])))
 
@@ -459,8 +486,9 @@ class VideoFactoryApp(tk.Tk):
         product=self.product
         source_file=str(clip["source_file"])
         second=(float(clip["start"])+float(clip["end"]))/2
-        self._run("產生模糊背景構圖預覽（不呼叫 AI）…",
-                  lambda:factory.preview_frame(product,source_file,second),
+        layout=self.draft.get("brief",{}).get("layout","blur_fit")
+        self._run("產生草稿構圖預覽（不呼叫 AI）…",
+                  lambda:factory.preview_frame(product,source_file,second,layout=layout),
                   lambda path:self._open_path(Path(path)))
 
     def _approve_render(self) -> None:

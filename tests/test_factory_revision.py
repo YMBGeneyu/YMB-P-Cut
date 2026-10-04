@@ -38,10 +38,13 @@ class TranscriptRevisionTests(unittest.TestCase):
         self.assertTrue(all(item["end"] - item["start"] == 6.0 for item in result))
 
     def test_long_segment_without_word_timestamps_is_rejected_without_guessing(self) -> None:
-        with self.assertRaisesRegex(factory.FactoryError, "缺少 word timestamps"):
-            factory._whisper_transcript_segments([
-                {"start": 0, "end": 600, "text": "no trustworthy internal alignment"},
-            ])
+        result = factory._whisper_transcript_segments([
+            {"start": 0, "end": 600, "text": "no trustworthy internal alignment"},
+        ])
+        self.assertEqual(len(result), 1)
+        self.assertTrue(result[0]["needs_review"])
+        self.assertFalse(result[0]["approved"])
+        self.assertIn("未推測", result[0]["review_reason"])
 
     def test_six_hundred_seconds_of_unpunctuated_word_timestamps_stays_usable(self) -> None:
         words = [
@@ -132,7 +135,7 @@ class FactoryRevisionFFmpegTests(unittest.TestCase):
         manifest_path = factory.render(self.root, plan_path.relative_to(self.root).as_posix())
         record = json.loads(manifest_path.read_text(encoding="utf-8"))["videos"][0]
         self.assertEqual(record["status"], "rendered")
-        self.assertRegex(Path(record["output_file"]).name, r"^001-unique-video-id-[0-9a-f]{12}-render-")
+        self.assertRegex(Path(record["output_file"]).name, r"^unique-video-id-[0-9a-f]{12}-render-.*-001\.mp4$")
         self.assertTrue((self.root / record["preview_file"]).is_file())
         probe = subprocess.run([
             self.ffprobe, "-v", "error", "-show_entries", "format=duration", "-of", "json",
@@ -178,8 +181,8 @@ class FactoryRevisionFFmpegTests(unittest.TestCase):
         failure = subprocess.CompletedProcess([], 1, "", "simulated whisper failure")
         with mock.patch.object(factory, "_require_program", side_effect=lambda name: f"/fake/{name}"), \
              mock.patch.object(factory.subprocess, "run", return_value=failure):
-            with self.assertRaisesRegex(factory.FactoryError, "whisper 轉錄"):
-                factory.transcribe(self.root, source_ids=["source"], force=True)
+            report = factory.transcribe(self.root, source_ids=["source"], force=True)
+        self.assertEqual(report["failed"][0]["source_id"], "source")
         self.assertEqual((self.root / "transcripts/source.json").read_text(encoding="utf-8"), original)
         self.assertFalse((self.root / "transcripts/backups").exists())
 

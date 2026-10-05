@@ -107,6 +107,43 @@ def validated_plan_relative(product: Path, plan_path: Path) -> str:
     return plan_path.relative_to(product).as_posix()
 
 
+def product_validation_error(product: Path) -> str | None:
+    product=Path(product)
+    if not product.is_dir(): return "產品資料夾不存在"
+    if not (product/"config.json").is_file() or not (product/"sources.json").is_file():
+        return "缺少 config.json 或 sources.json"
+    try:
+        factory._load_config(product.resolve()); operator.load_sources(product.resolve())
+    except Exception as exc: return str(exc)
+    return None
+
+
+def initialize_fresh_default(default: Path, initializer: Callable[[Path],None]=factory.init_product) -> bool:
+    """Initialize only a new/default tree containing no user files."""
+    default=Path(default)
+    if product_validation_error(default) is None:return False
+    if default.exists():
+        files=[path for path in default.rglob("*") if path.is_file() or path.is_symlink()]
+        if files:return False
+        for directory in sorted((path for path in default.rglob("*") if path.is_dir()),key=lambda p:len(p.parts),reverse=True):
+            directory.rmdir()
+        default.rmdir()
+    initializer(default)
+    return True
+
+
+def valid_products(products_dir: Path) -> tuple[list[Path],list[tuple[Path,str]]]:
+    products_dir=Path(products_dir); products_dir.mkdir(parents=True,exist_ok=True)
+    valid,broken=[],[]
+    for path in sorted((item for item in products_dir.iterdir() if item.is_dir()),key=lambda p:p.name.casefold()):
+        error=product_validation_error(path)
+        if error:
+            broken.append((path,error))
+        else:
+            valid.append(path)
+    return valid,broken
+
+
 def call_ai_backend(backend: Any, *, product: Path, brief: dict[str, Any], api_key: str,
                     model: str, allow_cloud: bool, source_ids: list[str],
                     include_images: bool, max_requests: int, progress: Callable,
@@ -262,11 +299,22 @@ class VideoFactoryApp(tk.Tk):
 
     def _load_products(self) -> None:
         PRODUCTS_DIR.mkdir(parents=True,exist_ok=True)
-        values=[str(p) for p in sorted(PRODUCTS_DIR.iterdir()) if p.is_dir()]
+        valid,broken=valid_products(PRODUCTS_DIR)
+        if not valid:
+            try:
+                initialize_fresh_default(DEFAULT_PRODUCT)
+            except Exception as exc:
+                messagebox.showerror("無法建立預設產品",str(exc),parent=self)
+            valid,broken=valid_products(PRODUCTS_DIR)
+        values=[str(path) for path in valid]
         self.product_combo["values"]=values
+        self.product_combo.set("")
         if str(DEFAULT_PRODUCT) in values: self.product_combo.set(str(DEFAULT_PRODUCT))
         elif values: self.product_combo.set(values[0])
         if self.product_combo.get(): self._select_product()
+        if broken:
+            names="\n".join(f"{path.name}：{error}" for path,error in broken)
+            messagebox.showwarning("略過殘缺產品",f"下列資料夾未加入產品選單；為避免覆蓋既有資料，未自動建立空設定：\n{names}",parent=self)
     def _select_product(self) -> None:
         if self._busy(): messagebox.showinfo("工作進行中","工作完成前不能切換產品。"); self.product_combo.set(str(self.product)); return
         self.product=Path(self.product_combo.get()).resolve(); self.draft_path=None; self.draft={}; self.versions.delete(*self.versions.get_children())
@@ -279,8 +327,10 @@ class VideoFactoryApp(tk.Tk):
         self._run("建立產品資料夾…",lambda: factory.init_product(path),lambda _r:self._load_products())
     def _refresh_sources(self) -> None:
         self.sources.delete(*self.sources.get_children())
+        error=product_validation_error(self.product)
+        if error: self.status.set(f"產品無法使用：{error}"); return
         try: values=operator.load_sources(self.product)
-        except Exception: values=[]
+        except Exception as exc: self.status.set(f"來源清單錯誤：{exc}"); return
         for source in values:
             transcript=self.product/str(source.get("transcript_file",""))
             state="待分析"
@@ -292,11 +342,17 @@ class VideoFactoryApp(tk.Tk):
                 except Exception: state="逐字稿損壞"
             self.sources.insert("", "end", values=(source.get("id",""),source.get("file",""),state))
     def _import_files(self) -> None:
+        if not self._require_product_ready():return
         values=filedialog.askopenfilenames(parent=self,title="選擇影片",filetypes=[("影片","*.mp4 *.mov *.m4v *.mkv *.webm")])
         if values: self._import_paths([Path(v) for v in values])
     def _import_folder(self) -> None:
+        if not self._require_product_ready():return
         value=filedialog.askdirectory(parent=self,title="選擇影片資料夾")
         if value: self._import_paths([Path(value)])
+    def _require_product_ready(self) -> bool:
+        error=product_validation_error(self.product)
+        if error: messagebox.showerror("產品尚未初始化",f"目前產品無法匯入素材：{error}\n請建立新產品或請維護人員修復；不會自動建立空來源清單。",parent=self); return False
+        return True
     def _import_paths(self,paths: list[Path]) -> None:
         product=self.product
         def work(): return [operator.import_media(product,p) for p in paths]

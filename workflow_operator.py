@@ -124,9 +124,9 @@ def load_sources(product: Path) -> list[dict[str, Any]]:
 
 
 def register_media(product: Path) -> int:
+    sources = load_sources(product)
     media_dir = product / "media"
     media_dir.mkdir(parents=True, exist_ok=True)
-    sources = load_sources(product)
     known = {str(item.get("file")) for item in sources}
     used_ids = {str(item.get("id")) for item in sources}
     known_hashes: set[str] = set()
@@ -173,6 +173,9 @@ def register_media(product: Path) -> int:
 
 
 def import_media(product: Path, supplied: Path) -> tuple[int, int]:
+    if not (product / "config.json").is_file() or not (product / "sources.json").is_file():
+        raise OperatorError("產品尚未初始化完成，請先新增或選取有效產品，再匯入影片。")
+    load_sources(product)
     if not supplied.exists():
         raise OperatorError(f"找不到：{supplied}")
     if supplied.is_file():

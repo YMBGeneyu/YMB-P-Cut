@@ -17,6 +17,16 @@ spec.loader.exec_module(operator_module)
 
 
 class OperatorTests(unittest.TestCase):
+    def test_import_requires_initialized_product_without_creating_media(self):
+        with tempfile.TemporaryDirectory() as directory:
+            product=Path(directory)/"unfinished"
+            source=Path(directory)/"input.mp4"
+            source.write_bytes(b"test")
+            with self.assertRaisesRegex(operator_module.OperatorError,"初始化"):
+                operator_module.import_media(product,source)
+            self.assertFalse(product.exists())
+            self.assertEqual(source.read_bytes(),b"test")
+
     def setUp(self) -> None:
         self.temporary = tempfile.TemporaryDirectory(prefix="operator 測試 ' ")
         self.base = Path(self.temporary.name)

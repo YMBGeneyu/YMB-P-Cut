@@ -17,9 +17,8 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, simpledialog, ttk
 
 APP_DIR = Path(__file__).resolve().parent
-PRODUCTS_DIR = APP_DIR / "products"
-DEFAULT_PRODUCT = PRODUCTS_DIR / "first-product"
 LAYOUTS = {"模糊背景＋完整畫面":"blur_fit", "中央裁切滿版":"center_crop"}
+SUBTITLE_MODES = {"下方字幕":"bottom", "上方字幕":"top", "不燒字幕":"off"}
 PRODUCT_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
 
 
@@ -38,6 +37,7 @@ factory = _module("video_factory_core", "factory.py")
 # Python's stdlib operator module.
 sys.modules.setdefault("factory", factory)
 operator = _module("video_factory_workflow_operator", "workflow_operator.py")
+project_store = _module("video_factory_project_store", "project_store.py")
 
 
 def clean_lines(value: str) -> list[str]:
@@ -63,13 +63,23 @@ def validate_brief(values: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("數量須介於 1 到 300。")
     layout=LAYOUTS.get(str(values.get("layout","blur_fit")),str(values.get("layout","blur_fit")))
     if layout not in LAYOUTS.values(): raise ValueError("請選擇有效構圖方式。")
+    subtitle_mode=SUBTITLE_MODES.get(str(values.get("subtitle_mode","bottom")),str(values.get("subtitle_mode","bottom")))
+    if subtitle_mode not in SUBTITLE_MODES.values(): raise ValueError("請選擇有效字幕模式。")
+    try:
+        subtitle_size,cta_size=int(values.get("subtitle_size",54)),int(values.get("cta_size",54))
+    except (TypeError,ValueError) as exc: raise ValueError("字幕與 CTA 大小須為整數。") from exc
+    if not 20<=subtitle_size<=120 or not 20<=cta_size<=120: raise ValueError("字幕與 CTA 大小須介於 20 到 120。")
     brief.update({
         "layout": layout,
+        "subtitle_mode": subtitle_mode,
+        "subtitle_size": subtitle_size,
+        "cta_size": cta_size,
         "target_seconds": seconds,
         "count": count,
         "approved_claims": clean_lines(str(values.get("approved_claims", ""))),
         "forbidden_claims": clean_lines(str(values.get("forbidden_claims", ""))),
         "music_file": str(values.get("music_file", "")).strip() or None,
+        "product_terms": [term.strip() for term in re.split(r"[,，\n]",str(values.get("product_terms", ""))) if term.strip()],
     })
     return brief
 
@@ -135,7 +145,7 @@ def initialize_fresh_default(default: Path, initializer: Callable[[Path],None]=f
 def valid_products(products_dir: Path) -> tuple[list[Path],list[tuple[Path,str]]]:
     products_dir=Path(products_dir); products_dir.mkdir(parents=True,exist_ok=True)
     valid,broken=[],[]
-    for path in sorted((item for item in products_dir.iterdir() if item.is_dir()),key=lambda p:p.name.casefold()):
+    for path in sorted((item for item in products_dir.iterdir() if item.is_dir() and not item.name.startswith(".")),key=lambda p:p.name.casefold()):
         error=product_validation_error(path)
         if error:
             broken.append((path,error))
@@ -171,7 +181,8 @@ class VideoFactoryApp(tk.Tk):
         self.worker: threading.Thread | None = None
         self.cancel_event = threading.Event()
         self.closing_requested = False
-        self.product = DEFAULT_PRODUCT
+        self.products_dir = project_store.projects_root()
+        self.product = self.products_dir / "first-project"
         self.draft_path: Path | None = None
         self.draft: dict[str, Any] = {}
         self.api_key = ""
@@ -182,12 +193,19 @@ class VideoFactoryApp(tk.Tk):
 
     def _make_ui(self) -> None:
         top = ttk.Frame(self, padding=10); top.pack(fill="x")
-        ttk.Label(top, text="產品資料夾").pack(side="left")
+        ttk.Label(top, text="專案").pack(side="left")
         self.product_combo = ttk.Combobox(top, state="readonly", width=45)
         self.product_combo.pack(side="left", padx=8)
         self.product_combo.bind("<<ComboboxSelected>>", lambda _e: self._select_product())
-        ttk.Button(top, text="新增產品", command=self._new_product).pack(side="left")
+        ttk.Button(top, text="新增專案", command=self._new_product).pack(side="left")
+        ttk.Button(top, text="開啟專案…", command=self._open_project).pack(side="left",padx=4)
+        ttk.Button(top, text="刪除專案", command=self._delete_project).pack(side="left")
+        ttk.Button(top, text="儲存位置…", command=self._choose_projects_root).pack(side="left",padx=4)
         ttk.Button(top, text="環境檢查", command=self._doctor).pack(side="right")
+        self.workflow_text=tk.StringVar(value="建立專案 → 匯入 → 轉錄 → 填需求 → 選素材 → AI 規劃 → 核准輸出")
+        ttk.Label(self,textvariable=self.workflow_text,anchor="center",padding=(10,2),foreground="#1b5e20").pack(fill="x")
+        self.missing_text=tk.StringVar(value="")
+        ttk.Label(self,textvariable=self.missing_text,anchor="w",padding=(10,2),foreground="#9a5b00").pack(fill="x")
         ttk.Label(self, textvariable=self.status, anchor="w", padding=(10, 5)).pack(fill="x", side="bottom")
         self.tabs = ttk.Notebook(self); self.tabs.pack(fill="both", expand=True, padx=10, pady=4)
         self.media_tab = ttk.Frame(self.tabs, padding=10)
@@ -200,21 +218,25 @@ class VideoFactoryApp(tk.Tk):
 
     def _media_ui(self) -> None:
         buttons = ttk.Frame(self.media_tab); buttons.pack(fill="x", pady=(0, 8))
-        ttk.Button(buttons, text="匯入影片…", command=self._import_files).pack(side="left")
-        ttk.Button(buttons, text="匯入資料夾…", command=self._import_folder).pack(side="left", padx=6)
-        ttk.Button(buttons, text="本機轉錄", command=self._transcribe).pack(side="left")
+        self.import_file_button=ttk.Button(buttons, text="匯入影片…", command=self._import_files); self.import_file_button.pack(side="left")
+        self.import_folder_button=ttk.Button(buttons, text="匯入資料夾…", command=self._import_folder); self.import_folder_button.pack(side="left", padx=6)
+        self.transcribe_button=ttk.Button(buttons, text="本機轉錄", command=self._transcribe); self.transcribe_button.pack(side="left")
         ttk.Button(buttons, text="重新轉錄選取來源", command=self._retranscribe).pack(side="left",padx=4)
+        ttk.Button(buttons,text="刪除選取逐字稿",command=self._delete_transcript).pack(side="left",padx=4)
+        ttk.Button(buttons,text="移除選取素材",command=self._remove_source).pack(side="left",padx=4)
         ttk.Button(buttons, text="修正字幕…", command=self._edit_transcript).pack(side="left",padx=6)
+        ttk.Button(buttons,text="編輯標籤…",command=self._edit_tags).pack(side="left")
         ttk.Label(self.media_tab, text="在表格中多選，作為本次可送 AI 的範圍").pack(anchor="w",pady=(0,6))
-        self.sources = ttk.Treeview(self.media_tab, columns=("source_id","file","state"), show="headings", selectmode="extended")
-        for col, label, width in (("source_id","來源 ID",180),("file","影片",620),("state","逐字稿",120)):
+        self.sources = ttk.Treeview(self.media_tab, columns=("source_id","file","tags","state"), show="headings", selectmode="extended")
+        for col, label, width in (("source_id","來源 ID",150),("file","原始檔名",430),("tags","標籤",220),("state","逐字稿",120)):
             self.sources.heading(col,text=label); self.sources.column(col,width=width,anchor="w")
         self.sources.pack(fill="both", expand=True)
+        self.sources.bind("<<TreeviewSelect>>",lambda _event:self._update_workflow_state())
 
     def _brief_ui(self) -> None:
         self.brief_vars: dict[str, tk.StringVar] = {}
         form = ttk.Frame(self.brief_tab); form.pack(fill="x")
-        fields = (("brand","品牌"),("product_name","產品名稱"),("product_id","產品代號"),("ta","目標受眾（TA）"),("theme","主題"),("direction","內容方向"),("cta","CTA"),("target_seconds","秒數 8–180"),("count","數量 1–300"),("music_file","配樂（選填）"))
+        fields = (("brand","品牌"),("product_name","產品名稱"),("product_id","產品代號"),("product_terms","產品詞彙（用逗號或換行分隔）"),("ta","目標受眾（TA）"),("theme","主題"),("direction","內容方向"),("cta","CTA"),("target_seconds","秒數 8–180"),("count","數量 1–300"),("music_file","配樂（選填）"))
         for row,(key,label) in enumerate(fields):
             ttk.Label(form,text=label).grid(row=row,column=0,sticky="w",pady=3)
             var=tk.StringVar(); self.brief_vars[key]=var
@@ -225,6 +247,14 @@ class VideoFactoryApp(tk.Tk):
         self.brief_vars["layout"]=tk.StringVar(value=next(iter(LAYOUTS)))
         ttk.Combobox(form,textvariable=self.brief_vars["layout"],values=list(LAYOUTS),state="readonly").grid(row=len(fields),column=1,sticky="ew",padx=8)
         ttk.Label(form,text="中央裁切可能裁掉側邊人物／產品；請先預覽。不是講者追蹤。",wraplength=600).grid(row=len(fields)+1,column=1,sticky="w")
+        ttk.Label(form,text="字幕模式").grid(row=len(fields)+2,column=0,sticky="w",pady=3)
+        self.brief_vars["subtitle_mode"]=tk.StringVar(value="下方字幕")
+        ttk.Combobox(form,textvariable=self.brief_vars["subtitle_mode"],values=list(SUBTITLE_MODES),state="readonly").grid(row=len(fields)+2,column=1,sticky="ew",padx=8)
+        size_row=ttk.Frame(form); size_row.grid(row=len(fields)+3,column=1,sticky="w",padx=8,pady=3)
+        self.brief_vars["subtitle_size"]=tk.StringVar(value="54"); self.brief_vars["cta_size"]=tk.StringVar(value="54")
+        ttk.Label(form,text="字體大小").grid(row=len(fields)+3,column=0,sticky="w")
+        ttk.Label(size_row,text="字幕").pack(side="left"); ttk.Spinbox(size_row,from_=20,to=120,textvariable=self.brief_vars["subtitle_size"],width=6).pack(side="left",padx=(4,12))
+        ttk.Label(size_row,text="CTA").pack(side="left"); ttk.Spinbox(size_row,from_=20,to=120,textvariable=self.brief_vars["cta_size"],width=6).pack(side="left",padx=4)
         form.columnconfigure(1,weight=1)
         text_frame=ttk.Frame(self.brief_tab); text_frame.pack(fill="both",expand=True,pady=8)
         ttk.Label(text_frame,text="核准說法（每行一項）").grid(row=0,column=0,sticky="w")
@@ -232,7 +262,7 @@ class VideoFactoryApp(tk.Tk):
         self.approved_text=tk.Text(text_frame,height=7,width=36,wrap="word"); self.forbidden_text=tk.Text(text_frame,height=7,width=36,wrap="word")
         self.approved_text.grid(row=1,column=0,sticky="nsew",padx=(0,4)); self.forbidden_text.grid(row=1,column=1,sticky="nsew",padx=(4,0))
         text_frame.columnconfigure(0,weight=1); text_frame.columnconfigure(1,weight=1); text_frame.rowconfigure(1,weight=1)
-        ttk.Button(self.brief_tab,text="儲存需求",command=self._save_brief).pack(anchor="e")
+        self.save_brief_button=ttk.Button(self.brief_tab,text="儲存需求",command=self._save_brief); self.save_brief_button.pack(anchor="e")
 
     def _ai_ui(self) -> None:
         grid=ttk.Frame(self.ai_tab); grid.pack(fill="x")
@@ -251,7 +281,7 @@ class VideoFactoryApp(tk.Tk):
         ttk.Checkbutton(self.ai_tab,text="同時允許所選來源的必要抽樣畫面（不傳完整原片）",variable=self.include_images).pack(anchor="w")
         ttk.Label(self.ai_tab,text="每次只包含『素材』頁目前選取的來源。逐字稿與畫面可能含敏感內容，送出前會再次顯示範圍。",wraplength=850).pack(anchor="w",pady=8)
         actions=ttk.Frame(self.ai_tab); actions.pack(fill="x",pady=12)
-        ttk.Button(actions,text="AI 規劃…",command=self._plan).pack(side="left")
+        self.plan_button=ttk.Button(actions,text="AI 規劃…",command=self._plan); self.plan_button.pack(side="left")
         ttk.Button(actions,text="取消目前工作",command=self._cancel).pack(side="left",padx=8)
         self.api_state=ttk.Label(actions,text="API 未設定",foreground="#b00020"); self.api_state.pack(side="left",padx=15)
         self.key_var.trace_add("write",lambda *_: self.api_state.configure(text="API 已設定（未送出）" if self.key_var.get().strip() else "API 未設定",foreground="#207020" if self.key_var.get().strip() else "#b00020"))
@@ -261,7 +291,7 @@ class VideoFactoryApp(tk.Tk):
         ttk.Button(actions,text="查看細節",command=self._details).pack(side="left")
         ttk.Button(actions,text="開啟原片",command=self._open_source).pack(side="left",padx=6)
         ttk.Button(actions,text="構圖預覽",command=self._preview_layout).pack(side="left",padx=4)
-        ttk.Button(actions,text="核准選中並渲染",command=self._approve_render).pack(side="left")
+        self.render_button=ttk.Button(actions,text="核准選中並渲染",command=self._approve_render); self.render_button.pack(side="left")
         actions=ttk.Frame(self.output_tab); actions.pack(fill="x",pady=(0,8))
         ttk.Button(actions,text="重新開啟草稿…",command=self._open_draft).pack(side="left",padx=6)
         ttk.Button(actions,text="重新輸出已核准計畫…",command=self._rerender_plan).pack(side="left")
@@ -298,33 +328,60 @@ class VideoFactoryApp(tk.Tk):
         self.worker=threading.Thread(target=target,daemon=False); self.worker.start()
 
     def _load_products(self) -> None:
-        PRODUCTS_DIR.mkdir(parents=True,exist_ok=True)
-        valid,broken=valid_products(PRODUCTS_DIR)
+        self.products_dir=project_store.projects_root()
+        self.products_dir.mkdir(parents=True,exist_ok=True)
+        default_product=self.products_dir/"first-project"
+        valid,broken=valid_products(self.products_dir)
+        for recent in project_store.recent_projects():
+            if recent not in valid and product_validation_error(recent) is None: valid.append(recent)
         if not valid:
             try:
-                initialize_fresh_default(DEFAULT_PRODUCT)
+                initialize_fresh_default(default_product)
             except Exception as exc:
-                messagebox.showerror("無法建立預設產品",str(exc),parent=self)
-            valid,broken=valid_products(PRODUCTS_DIR)
+                messagebox.showerror("無法建立預設專案",str(exc),parent=self)
+            valid,broken=valid_products(self.products_dir)
         values=[str(path) for path in valid]
         self.product_combo["values"]=values
         self.product_combo.set("")
-        if str(DEFAULT_PRODUCT) in values: self.product_combo.set(str(DEFAULT_PRODUCT))
+        if str(self.product) in values: self.product_combo.set(str(self.product))
+        elif str(default_product) in values: self.product_combo.set(str(default_product))
         elif values: self.product_combo.set(values[0])
         if self.product_combo.get(): self._select_product()
         if broken:
             names="\n".join(f"{path.name}：{error}" for path,error in broken)
-            messagebox.showwarning("略過殘缺產品",f"下列資料夾未加入產品選單；為避免覆蓋既有資料，未自動建立空設定：\n{names}",parent=self)
+            messagebox.showwarning("略過殘缺專案",f"下列資料夾未加入專案選單；為避免覆蓋既有資料，未自動建立空設定：\n{names}",parent=self)
     def _select_product(self) -> None:
         if self._busy(): messagebox.showinfo("工作進行中","工作完成前不能切換產品。"); self.product_combo.set(str(self.product)); return
-        self.product=Path(self.product_combo.get()).resolve(); self.draft_path=None; self.draft={}; self.versions.delete(*self.versions.get_children())
+        self.product=Path(self.product_combo.get()).resolve(); project_store.remember_project(self.product); self.draft_path=None; self.draft={}; self.versions.delete(*self.versions.get_children())
         self.allow_cloud.set(False); self.include_images.set(False); self._refresh_sources(); self._load_brief()
     def _new_product(self) -> None:
-        name=simpledialog.askstring("新增產品","資料夾名稱（英數、底線或連字號）：",parent=self)
+        name=simpledialog.askstring("新增專案","專案資料夾名稱（英數、底線或連字號）：",parent=self)
         if not name: return
         if not PRODUCT_ID.fullmatch(name): messagebox.showerror("名稱不正確","請使用英數、底線或連字號。"); return
-        path=PRODUCTS_DIR/name
-        self._run("建立產品資料夾…",lambda: factory.init_product(path),lambda _r:self._load_products())
+        path=self.products_dir/name
+        self._run("建立專案…",lambda: factory.init_product(path),lambda _r:self._load_products())
+    def _open_project(self) -> None:
+        if self._busy(): messagebox.showinfo("工作進行中","工作完成前不能切換專案。"); return
+        value=filedialog.askdirectory(parent=self,title="選擇 YMB P-Cut 專案")
+        if not value:return
+        path=Path(value).resolve(); error=product_validation_error(path)
+        if error: messagebox.showerror("無法開啟專案",error,parent=self); return
+        project_store.remember_project(path); self.product=path; self._load_products()
+    def _delete_project(self) -> None:
+        if self._busy(): messagebox.showinfo("工作進行中","工作完成前不能刪除專案。"); return
+        error=product_validation_error(self.product)
+        if error: messagebox.showerror("無法刪除專案",error,parent=self); return
+        if not messagebox.askyesno("刪除專案",f"整個專案會移到專案儲存位置內的 .trash，可由管理者復原。\n\n{self.product}",parent=self):return
+        try: project_store.move_project_to_trash(self.product)
+        except Exception as exc: messagebox.showerror("刪除失敗",str(exc),parent=self); return
+        self.product=self.products_dir/"first-project"; self._load_products()
+    def _choose_projects_root(self) -> None:
+        if self._busy(): messagebox.showinfo("工作進行中","工作完成前不能變更儲存位置。"); return
+        value=filedialog.askdirectory(parent=self,title="選擇專案儲存位置",initialdir=self.products_dir)
+        if not value:return
+        try:self.products_dir=project_store.set_projects_root(Path(value))
+        except Exception as exc:messagebox.showerror("無法設定",str(exc),parent=self);return
+        self.product=self.products_dir/"first-project"; self._load_products()
     def _refresh_sources(self) -> None:
         self.sources.delete(*self.sources.get_children())
         error=product_validation_error(self.product)
@@ -340,7 +397,10 @@ class VideoFactoryApp(tk.Tk):
                     pending=sum(1 for row in rows if isinstance(row,dict) and row.get("needs_review") is True)
                     state=f"{pending} 段需處理" if pending else "已完成"
                 except Exception: state="逐字稿損壞"
-            self.sources.insert("", "end", values=(source.get("id",""),source.get("file",""),state))
+            filename=source.get("original_name") or Path(str(source.get("file",""))).name
+            tags="、".join(str(tag) for tag in source.get("tags",[]) if str(tag).strip())
+            self.sources.insert("", "end", values=(source.get("id",""),filename,tags,state))
+        self._update_workflow_state()
     def _import_files(self) -> None:
         if not self._require_product_ready():return
         values=filedialog.askopenfilenames(parent=self,title="選擇影片",filetypes=[("影片","*.mp4 *.mov *.m4v *.mkv *.webm")])
@@ -358,7 +418,11 @@ class VideoFactoryApp(tk.Tk):
         def work(): return [operator.import_media(product,p) for p in paths]
         self._run("正在匯入影片…",work,lambda _r:self._refresh_sources())
     def _transcribe(self) -> None:
-        product=self.product; self._run("本機轉錄中（資料不會上傳）…",lambda:factory.transcribe(product),self._transcribe_done)
+        product=self.product
+        brief_vars=getattr(self,"brief_vars",{})
+        term_var=brief_vars.get("product_terms")
+        terms=[term.strip() for term in re.split(r"[,，\n]",term_var.get() if term_var else "") if term.strip()]
+        self._run("本機轉錄中（資料不會上傳）…",lambda:factory.transcribe(product,product_terms=terms),self._transcribe_done)
     def _transcribe_done(self, report) -> None:
         self._refresh_sources()
         if not isinstance(report,dict): return
@@ -381,7 +445,52 @@ class VideoFactoryApp(tk.Tk):
         if not messagebox.askokcancel("重新轉錄", "將重新產生詞級時間碼並切成最長8秒片段。成功後先備份舊逐字稿，再替換為未核准的新逐字稿；相關舊草稿可能失效，需要重新規劃。原片不會修改。",parent=self):
             return
         product=self.product
-        self._run("重新轉錄選取來源…",lambda:factory.transcribe(product,source_ids=ids,force=True),self._transcribe_done)
+        brief_vars=getattr(self,"brief_vars",{})
+        term_var=brief_vars.get("product_terms")
+        terms=[term.strip() for term in re.split(r"[,，\n]",term_var.get() if term_var else "") if term.strip()]
+        def work():
+            kwargs={"source_ids":ids,"force":True}
+            if terms:kwargs["product_terms"]=terms
+            return factory.transcribe(product,**kwargs)
+        self._run("重新轉錄選取來源…",work,self._transcribe_done)
+
+    def _affected_warning(self, ids: list[str]) -> str:
+        affected=operator.affected_drafts(self.product,ids)
+        if not affected:return "沒有找到會受影響的既有草稿或計畫。"
+        shown="\n".join(f"• {value}" for value in affected[:8])
+        extra=f"\n…另有 {len(affected)-8} 個" if len(affected)>8 else ""
+        return f"下列 {len(affected)} 個草稿或計畫會失效：\n{shown}{extra}"
+
+    def _delete_transcript(self) -> None:
+        ids=selected_source_ids(self.sources)
+        if not ids:messagebox.showinfo("未選取","請選取要刪除逐字稿的素材。");return
+        warning=self._affected_warning(ids)
+        if not messagebox.askyesno("刪除逐字稿",warning+"\n\n逐字稿會移到專案的 .trash；原片保留。是否繼續？",parent=self):return
+        try:moved=operator.delete_transcripts(self.product,ids)
+        except Exception as exc:messagebox.showerror("刪除失敗",str(exc),parent=self);return
+        self._refresh_sources();messagebox.showinfo("完成",f"已移動 {len(moved)} 份逐字稿到 .trash。",parent=self)
+
+    def _remove_source(self) -> None:
+        ids=selected_source_ids(self.sources)
+        if not ids:messagebox.showinfo("未選取","請選取要移除的素材。");return
+        warning=self._affected_warning(ids)
+        if not messagebox.askyesno("移除素材",warning+"\n\n原片、逐字稿會移到專案的 .trash，來源紀錄會移除。是否繼續？",parent=self):return
+        try:moved=operator.remove_sources(self.product,ids)
+        except Exception as exc:messagebox.showerror("移除失敗",str(exc),parent=self);return
+        self._refresh_sources();messagebox.showinfo("完成",f"已移動 {len(moved)} 個檔案到 .trash。",parent=self)
+
+    def _edit_tags(self) -> None:
+        ids=selected_source_ids(self.sources)
+        if len(ids)!=1:messagebox.showinfo("選取一支素材","請選取一支素材後編輯標籤。");return
+        sources=operator.load_sources(self.product);source=next((item for item in sources if str(item.get("id"))==ids[0]),None)
+        if not source:return
+        initial="、".join(str(tag) for tag in source.get("tags",[]))
+        value=simpledialog.askstring("素材標籤","用逗號分隔，例如：產品近拍、工廠、使用情境",initialvalue=initial,parent=self)
+        if value is None:return
+        source["tags"]=[tag.strip() for tag in re.split(r"[,，、\n]",value) if tag.strip()]
+        try:operator.write_json(self.product/"sources.json",sources)
+        except Exception as exc:messagebox.showerror("儲存失敗",str(exc),parent=self);return
+        self._refresh_sources()
 
     def _edit_transcript(self) -> None:
         if self._busy(): messagebox.showinfo("工作進行中","工作完成前不能修正字幕。"); return
@@ -431,21 +540,52 @@ class VideoFactoryApp(tk.Tk):
         if self._busy() and not quiet:
             messagebox.showinfo("工作進行中","工作完成前不能儲存新的需求；目前工作使用啟動當下的內容。")
             return {}
-        brief=validate_brief(self._form_values())
-        operator.write_json(self.product/"brief.json",brief)
+        try:
+            brief=validate_brief(self._form_values())
+            operator.write_json(self.product/"brief.json",brief)
+        except Exception as exc:
+            if quiet: raise
+            messagebox.showerror("需求儲存失敗",str(exc),parent=self)
+            return {}
         if not quiet: messagebox.showinfo("已儲存","需求已儲存；API 金鑰與雲端同意未寫入檔案。")
+        self._update_workflow_state()
         return brief
     def _load_brief(self) -> None:
         path=self.product/"brief.json"
-        for key,var in self.brief_vars.items(): var.set("30" if key=="target_seconds" else "10" if key=="count" else next(iter(LAYOUTS)) if key=="layout" else "")
+        for key,var in self.brief_vars.items():
+            default="30" if key=="target_seconds" else "10" if key=="count" else next(iter(LAYOUTS)) if key=="layout" else "下方字幕" if key=="subtitle_mode" else "54" if key in {"subtitle_size","cta_size"} else ""
+            var.set(default)
         self.approved_text.delete("1.0","end"); self.forbidden_text.delete("1.0","end")
         if not path.is_file(): return
         try: brief=operator.read_json(path)
         except Exception: return
         for key,var in self.brief_vars.items(): var.set("" if brief.get(key) is None else str(brief.get(key,"")))
         self.brief_vars["layout"].set(next((k for k,v in LAYOUTS.items() if v==brief.get("layout","blur_fit")),next(iter(LAYOUTS))))
+        self.brief_vars["subtitle_mode"].set(next((k for k,v in SUBTITLE_MODES.items() if v==brief.get("subtitle_mode","bottom")),"下方字幕"))
+        self.brief_vars["product_terms"].set("、".join(brief.get("product_terms",[])))
         for widget,key in ((self.approved_text,"approved_claims"),(self.forbidden_text,"forbidden_claims")):
             widget.delete("1.0","end"); widget.insert("1.0","\n".join(brief.get(key,[])))
+        self._update_workflow_state()
+
+    def _update_workflow_state(self) -> None:
+        if not hasattr(self,"sources"):return
+        ready=product_validation_error(self.product) is None
+        source_count=len(self.sources.get_children()) if ready else 0
+        states=[str(self.sources.set(item,"state")) for item in self.sources.get_children()]
+        transcribed=any(state=="已完成" for state in states)
+        brief_ready=(self.product/"brief.json").is_file() if ready else False
+        selected=bool(self.sources.selection())
+        draft_ready=bool(self.draft and draft_versions(self.draft))
+        completed=[ready,source_count>0,transcribed,brief_ready,selected,draft_ready]
+        labels=["建立專案","匯入","轉錄","填需求","選素材","AI 規劃","核准輸出"]
+        current=next((index for index,value in enumerate(completed) if not value),len(completed))
+        self.workflow_text.set(" → ".join((f"【{label}】" if index==current else f"✓ {label}" if index<current else label) for index,label in enumerate(labels)))
+        missing=["請先建立或開啟有效專案","請先匯入影片","請先完成至少一支逐字稿","請先儲存需求","請在素材表選取本次來源","請先完成 AI 規劃"]
+        self.missing_text.set("" if current>=len(missing) else missing[current])
+        if hasattr(self,"transcribe_button"):self.transcribe_button.configure(state="normal" if source_count else "disabled")
+        if hasattr(self,"save_brief_button"):self.save_brief_button.configure(state="normal" if ready else "disabled")
+        if hasattr(self,"plan_button"):self.plan_button.configure(state="normal" if transcribed and brief_ready and selected else "disabled")
+        if hasattr(self,"render_button"):self.render_button.configure(state="normal" if draft_ready else "disabled")
 
     def _backend(self): return _module("video_factory_ai_workflow", "ai_workflow.py")
     def _credentials(self):
@@ -488,6 +628,7 @@ class VideoFactoryApp(tk.Tk):
             hook_id=str(item.get("hook_clip_id",item.get("hook","")))
             hook=next((str(c.get("text","")) for c in self.draft.get("clips",[]) if str(c.get("id"))==hook_id),hook_id)
             self.versions.insert("","end",iid=version_id,values=(version_id,item.get("core_theme",item.get("core_theme_id","")),item.get("hypothesis",""),hook,seconds))
+        self._update_workflow_state()
         self.tabs.select(self.output_tab)
     def _open_draft(self) -> None:
         if self._busy(): messagebox.showinfo("工作進行中","工作完成前不能切換草稿。"); return

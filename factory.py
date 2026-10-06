@@ -31,6 +31,7 @@ OUTPUT_SAMPLE_RATE = 48000
 PREVIEW_KEEP_COUNT = 20
 VIDEO_EXTENSIONS = {".mp4", ".mov", ".m4v", ".mkv", ".webm"}
 CLAUSE_ENDINGS = ("。", "！", "？", "!", "?", ";", "；", ",", "，", ":", "：")
+_OPENCC_CONVERTER: Any = None
 
 
 class FactoryError(Exception):
@@ -145,6 +146,7 @@ def _load_sources(root: Path, require_media: bool = False) -> list[dict[str, Any
 
 
 def init_product(root: Path) -> None:
+    root = Path(root).expanduser().resolve()
     forbidden = {Path("/").resolve(), Path.home().resolve(), Path(__file__).resolve().parent}
     if root.resolve() in forbidden:
         raise FactoryError(f"為避免檔案散落，這個位置不能作為產品資料夾：{root}")
@@ -176,6 +178,11 @@ def init_product(root: Path) -> None:
         "font_family": font_family,
         "music_file": None,
         "music_volume": 0.10,
+        "transcription_model": "base",
+        "product_terms": [],
+        "subtitle_mode": "bottom",
+        "subtitle_size": 54,
+        "cta_size": 54,
     }
     _write_json(root / "config.json", config)
     _write_json(root / "sources.json", [])
@@ -298,8 +305,21 @@ def _whisper_transcript_segments(raw_segments: list[Any]) -> list[dict[str, Any]
     return chunks
 
 
-def transcribe(root: Path, source_ids: list[str] | None = None, force: bool = False) -> dict[str, Any]:
-    _load_config(root)
+def _to_traditional_chinese(value: str) -> str:
+    global _OPENCC_CONVERTER
+    try:
+        from opencc import OpenCC
+    except ImportError as exc:
+        raise FactoryError("缺少繁體轉換套件；請執行重新安裝.command") from exc
+    if _OPENCC_CONVERTER is None:
+        _OPENCC_CONVERTER = OpenCC("s2twp")
+    return str(_OPENCC_CONVERTER.convert(value))
+
+
+def transcribe(root: Path, source_ids: list[str] | None = None, force: bool = False,
+               model: str | None = None, product_terms: list[str] | None = None) -> dict[str, Any]:
+    root = Path(root).expanduser().resolve()
+    config = _load_config(root)
     sources = _load_sources(root, require_media=True)
     if not sources:
         raise FactoryError("sources.json 還沒有來源影片")
@@ -313,8 +333,15 @@ def transcribe(root: Path, source_ids: list[str] | None = None, force: bool = Fa
         sources = [source for source in sources if source["id"] in requested]
     whisper = _require_program("whisper")
     ffmpeg = _require_program("ffmpeg")
-    whisper_model = Path(__file__).resolve().parent / "models" / "base.pt"
-    model_argument = str(whisper_model) if whisper_model.is_file() else "base"
+    selected_model = (model or str(config.get("transcription_model", "base"))).strip()
+    if not selected_model or not re.fullmatch(r"[A-Za-z0-9._-]+", selected_model):
+        raise FactoryError("轉錄模型名稱無效")
+    whisper_model = Path(__file__).resolve().parent / "models" / f"{selected_model}.pt"
+    model_argument = str(whisper_model) if whisper_model.is_file() else selected_model
+    terms = product_terms if product_terms is not None else config.get("product_terms", [])
+    if not isinstance(terms, list) or any(not isinstance(term, str) for term in terms):
+        raise FactoryError("產品詞彙必須是字串陣列")
+    initial_prompt = "、".join(term.strip() for term in terms if term.strip())
     child_environment = dict(os.environ)
     child_environment["PATH"] = str(Path(ffmpeg).resolve().parent) + os.pathsep + child_environment.get("PATH", "")
     report: dict[str, Any] = {"completed": [], "skipped": [], "failed": [], "needs_review": []}
@@ -333,6 +360,8 @@ def transcribe(root: Path, source_ids: list[str] | None = None, force: bool = Fa
                     "--fp16", "False", "--output_format", "json", "--word_timestamps", "True",
                     "--output_dir", temporary,
                 ]
+                if initial_prompt:
+                    command.extend(["--initial_prompt", initial_prompt])
                 print(f"本機轉錄：{source['id']}")
                 result = subprocess.run(command, capture_output=True, text=True, env=child_environment)
                 if result.returncode != 0:
@@ -346,6 +375,8 @@ def transcribe(root: Path, source_ids: list[str] | None = None, force: bool = Fa
                 transcript = _whisper_transcript_segments(segments)
                 if not transcript:
                     raise FactoryError("whisper 未產生可用逐字稿")
+                for item in transcript:
+                    item["text"] = _to_traditional_chinese(str(item.get("text", "")))
                 if destination.exists():
                     backup_dir = root / "transcripts" / "backups"
                     backup_dir.mkdir(parents=True, exist_ok=True)
@@ -555,8 +586,50 @@ def _ass_text(value: str) -> str:
     return r"\N".join(" ".join(line.split()) for line in lines)
 
 
-def _write_ass(path: Path, sequence: list[dict[str, Any]], cta: str, font_name: str) -> None:
+def _subtitle_chunks(value: str, line_chars: int = 14, max_lines: int = 2) -> list[str]:
+    """Wrap at 14 characters and split overflow into two-line cues."""
+    text = str(value).replace("\r\n", "\n").replace("\r", "\n")
+    if not text.strip():
+        return []
+    lines: list[str] = []
+    for paragraph in text.split("\n"):
+        paragraph = " ".join(paragraph.split())
+        if not paragraph:
+            continue
+        tokens = re.findall(r"[A-Za-z0-9][A-Za-z0-9._+/%-]*|.", paragraph)
+        current = ""
+        for token in tokens:
+            if len(token) > line_chars:
+                if current:
+                    lines.append(current.strip())
+                    current = ""
+                lines.extend(token[index:index + line_chars] for index in range(0, len(token), line_chars))
+                continue
+            if not current:
+                current = token
+            elif len(current) + len(token) <= line_chars:
+                current += token
+            else:
+                lines.append(current.strip())
+                current = token
+        if current.strip():
+            lines.append(current.strip())
+    return [r"\N".join(lines[index:index + max_lines])
+            for index in range(0, len(lines), max_lines)]
+
+
+def _write_ass(path: Path, sequence: list[dict[str, Any]], cta: str, font_name: str,
+               subtitle_mode: str = "bottom", subtitle_size: int = 54,
+               cta_size: int = 54) -> None:
+    if subtitle_mode not in {"bottom", "top", "off"}:
+        raise FactoryError("字幕模式必須是 bottom、top 或 off")
+    if not 20 <= int(subtitle_size) <= 120 or not 20 <= int(cta_size) <= 120:
+        raise FactoryError("字幕與 CTA 大小必須介於 20 到 120")
     content_duration = sum(float(item["duration"]) for item in sequence)
+    subtitle_alignment = 8 if subtitle_mode == "top" else 2
+    subtitle_margin = 300 if subtitle_mode == "top" else 360
+    cta_alignment = 2 if subtitle_mode == "top" else 8
+    cta_margin = 260
     lines = [
         "[Script Info]",
         "ScriptType: v4.00+",
@@ -567,8 +640,8 @@ def _write_ass(path: Path, sequence: list[dict[str, Any]], cta: str, font_name: 
         "",
         "[V4+ Styles]",
         "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
-        f"Style: Default,{font_name},54,&H00FFFFFF,&H000000FF,&H00101010,&H90000000,-1,0,0,0,100,100,0,0,1,4,1,2,120,120,360,1",
-        f"Style: CTA,{font_name},64,&H00FFFFFF,&H000000FF,&H00303030,&HC0000000,-1,0,0,0,100,100,0,0,3,3,0,8,140,140,260,1",
+        f"Style: Default,{font_name},{int(subtitle_size)},&H00FFFFFF,&H000000FF,&H00101010,&H90000000,-1,0,0,0,100,100,0,0,1,4,1,{subtitle_alignment},120,120,{subtitle_margin},1",
+        f"Style: CTA,{font_name},{int(cta_size)},&H00FFFFFF,&H000000FF,&H00303030,&HC0000000,-1,0,0,0,100,100,0,0,3,3,0,{cta_alignment},140,140,{cta_margin},1",
         "",
         "[Events]",
         "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
@@ -576,7 +649,15 @@ def _write_ass(path: Path, sequence: list[dict[str, Any]], cta: str, font_name: 
     cursor = 0.0
     for segment in sequence:
         end = cursor + float(segment["duration"])
-        lines.append(f"Dialogue: 0,{_ass_time(cursor)},{_ass_time(end)},Default,,0,0,0,,{_ass_text(segment['text'])}")
+        chunks = _subtitle_chunks(str(segment.get("text", ""))) if subtitle_mode != "off" else []
+        weights = [max(1, len(chunk.replace(r"\N", ""))) for chunk in chunks]
+        total_weight = sum(weights)
+        cue_start = cursor
+        for index, (chunk, weight) in enumerate(zip(chunks, weights)):
+            cue_end = end if index == len(chunks) - 1 else cue_start + (end - cursor) * weight / total_weight
+            cue_text = _ass_text(chunk.replace(r"\N", "\n"))
+            lines.append(f"Dialogue: 0,{_ass_time(cue_start)},{_ass_time(cue_end)},Default,,0,0,0,,{cue_text}")
+            cue_start = cue_end
         cursor = end
     cta_start = max(0.0, content_duration - CTA_SECONDS)
     lines.append(f"Dialogue: 1,{_ass_time(cta_start)},{_ass_time(content_duration)},CTA,,0,0,0,,{_ass_text(cta)}")
@@ -734,6 +815,12 @@ def render(root: Path, selected_plan: str | None) -> Path:
     layout = settings.get("layout", "blur_fit")
     if layout not in {"blur_fit", "center_crop"}:
         raise FactoryError("計畫中的 layout 必須是 blur_fit 或 center_crop")
+    subtitle_mode = settings.get("subtitle_mode", "bottom")
+    try:
+        subtitle_size = int(settings.get("subtitle_size", 54))
+        cta_size = int(settings.get("cta_size", 54))
+    except (TypeError, ValueError) as exc:
+        raise FactoryError("字幕與 CTA 大小必須是整數") from exc
     try:
         music_volume = float(settings.get("music_volume", 0.10))
     except (TypeError, ValueError) as exc:
@@ -759,11 +846,12 @@ def render(root: Path, selected_plan: str | None) -> Path:
                 "music_mix": "configured volume, peak limiter 0.95",
             },
             "subtitle_layout": {
-                "format": "ASS burned-in",
-                "content_alignment": "bottom-center",
-                "content_margins_px": {"left": 120, "right": 120, "bottom": 360},
-                "cta_alignment": "top-center",
-                "cta_margins_px": {"left": 140, "right": 140, "top": 260},
+                "format": "none" if subtitle_mode == "off" else "ASS burned-in",
+                "content_alignment": subtitle_mode,
+                "subtitle_size": subtitle_size,
+                "cta_size": cta_size,
+                "characters_per_line": 14,
+                "maximum_lines_per_event": 2,
                 "scope": "generic 9:16 safe margins; platform overlays vary",
             },
             "layout": layout,
@@ -874,7 +962,9 @@ def render(root: Path, selected_plan: str | None) -> Path:
             id_hash = hashlib.sha256(video_id.encode("utf-8")).hexdigest()[:12]
             safe_filename = f"{safe_id}-{id_hash}-{run_id}-{render_number:03d}"
             ass_path = output_dir / f"{safe_filename}.ass"
-            _write_ass(ass_path, sequence, str(version.get("cta", "")), font_name)
+            _write_ass(ass_path, sequence, str(version.get("cta", "")), font_name,
+                       subtitle_mode=subtitle_mode, subtitle_size=subtitle_size,
+                       cta_size=cta_size)
             # libavfilter's nested quoting cannot represent every macOS path
             # reliably (notably a literal apostrophe). Keep the review copy in
             # the product folder, but feed FFmpeg an ASCII-only staging path.

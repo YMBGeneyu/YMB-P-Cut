@@ -22,7 +22,7 @@ def run_check() -> list[dict[str, object]]:
 
     record("Python 環境", Path(sys.prefix).resolve() == (ROOT / ".venv").resolve(),
            f"{sys.version.split()[0]} / {sys.prefix}")
-    for package in ("openai-whisper", "torch", "numpy", "numba", "tiktoken", "keyring"):
+    for package in ("openai-whisper", "mlx-whisper", "opencc-python-reimplemented", "torch", "numpy", "numba", "tiktoken", "keyring"):
         try:
             version = importlib.metadata.version(package)
             record(package, True, version)
@@ -89,11 +89,13 @@ def run_check() -> list[dict[str, object]]:
         record("繁體中文字體", False, str(exc))
     record("字體授權檔", (ROOT / "assets/fonts/OFL.txt").is_file(), "OFL.txt")
     try:
-        with tempfile.TemporaryFile(dir=ROOT) as handle:
+        import project_store
+        data_root=project_store.projects_root()
+        with tempfile.TemporaryFile(dir=data_root) as handle:
             handle.write(b"local-ready-check")
-        record("資料夾寫入", True, ROOT)
-    except OSError as exc:
-        record("資料夾寫入", False, str(exc))
+        record("專案資料夾寫入", True, data_root)
+    except (OSError, ImportError) as exc:
+        record("專案資料夾寫入", False, str(exc))
     free = shutil.disk_usage(ROOT).free / (1024 ** 3)
     record("可用空間", free >= 2, f"{free:.1f} GiB；長片與多支輸出需更多空間")
     return results

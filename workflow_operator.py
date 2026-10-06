@@ -13,6 +13,7 @@ import subprocess
 import sys
 import unicodedata
 import uuid
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -123,7 +124,21 @@ def load_sources(product: Path) -> list[dict[str, Any]]:
     return sources
 
 
-def register_media(product: Path) -> int:
+def _source_metadata(media: Path, *, original_name: str | None = None,
+                     original_path: str | None = None,
+                     imported_at: str | None = None) -> dict[str, Any]:
+    stat = media.stat()
+    return {
+        "original_name": original_name or media.name,
+        "original_path": original_path,
+        "imported_name": media.name,
+        "size_bytes": stat.st_size,
+        "sha256": file_sha256(media),
+        "imported_at": imported_at or datetime.now().astimezone().isoformat(timespec="seconds"),
+    }
+
+
+def register_media(product: Path, import_metadata: dict[str, dict[str, Any]] | None = None) -> int:
     sources = load_sources(product)
     media_dir = product / "media"
     media_dir.mkdir(parents=True, exist_ok=True)
@@ -144,8 +159,18 @@ def register_media(product: Path) -> int:
             continue
         digest = file_sha256(media)
         known_hashes.add(digest)
-        if source.get("sha256") != digest:
-            source["sha256"] = digest
+        defaults = _source_metadata(media, imported_at=datetime.fromtimestamp(
+            media.stat().st_mtime
+        ).astimezone().isoformat(timespec="seconds"))
+        changed = False
+        for key, value in defaults.items():
+            if key not in source or (key == "sha256" and source.get(key) != value):
+                source[key] = value
+                changed = True
+        if "tags" not in source:
+            source["tags"] = []
+            changed = True
+        if changed:
             metadata_changed = True
     added = 0
     for media in sorted(media_dir.iterdir(), key=lambda path: path.name.casefold()):
@@ -158,11 +183,14 @@ def register_media(product: Path) -> int:
         if digest in known_hashes:
             continue
         source_id = unique_source_id(media.stem, used_ids)
+        metadata = (import_metadata or {}).get(relative) or _source_metadata(media)
         sources.append({
             "id": source_id,
             "file": relative,
             "transcript_file": f"transcripts/{source_id}.json",
+            **metadata,
             "sha256": digest,
+            "tags": [],
         })
         known.add(relative)
         known_hashes.add(digest)
@@ -197,6 +225,7 @@ def import_media(product: Path, supplied: Path) -> tuple[int, int]:
         str(source.get("sha256")) for source in load_sources(product) if source.get("sha256")
     }
     copied = 0
+    imported: dict[str, dict[str, Any]] = {}
     for source in candidates:
         if source.parent.resolve() == media_dir.resolve():
             continue
@@ -205,9 +234,89 @@ def import_media(product: Path, supplied: Path) -> tuple[int, int]:
             continue
         destination = unique_path(media_dir, source.name)
         shutil.copy2(source, destination)
+        imported[f"media/{destination.name}"] = _source_metadata(
+            destination,
+            original_name=source.name,
+            original_path=str(source.resolve()),
+        )
         known_hashes.add(digest)
         copied += 1
-    return copied, added + register_media(product)
+    return copied, added + register_media(product, imported)
+
+
+def affected_drafts(product: Path, source_ids: list[str]) -> list[str]:
+    """Return draft/plan paths that refer to any selected source ID."""
+    wanted = set(source_ids)
+    affected: list[str] = []
+    for path in sorted((product / "plans").glob("**/*.json")):
+        try:
+            document = read_json(path)
+        except OperatorError:
+            continue
+        if any(f'"source_id": "{source_id}"' in json.dumps(document, ensure_ascii=False)
+               for source_id in wanted):
+            affected.append(path.relative_to(product).as_posix())
+    return affected
+
+
+def _project_trash(product: Path) -> Path:
+    trash = product / ".trash" / datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+    trash.mkdir(parents=True, exist_ok=False)
+    return trash
+
+
+def delete_transcripts(product: Path, source_ids: list[str]) -> list[str]:
+    sources = load_sources(product)
+    wanted = set(source_ids)
+    moved: list[str] = []
+    trash: Path | None = None
+    for source in sources:
+        if str(source.get("id")) not in wanted:
+            continue
+        relative = source.get("transcript_file")
+        if not isinstance(relative, str):
+            continue
+        path = (product / relative).resolve()
+        try:
+            path.relative_to(product.resolve())
+        except ValueError as exc:
+            raise OperatorError("逐字稿路徑不可離開專案資料夾") from exc
+        if path.is_file():
+            trash = trash or _project_trash(product)
+            destination = trash / "transcripts" / path.name
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(path), str(destination))
+            moved.append(relative)
+    return moved
+
+
+def remove_sources(product: Path, source_ids: list[str]) -> list[str]:
+    sources = load_sources(product)
+    wanted = set(source_ids)
+    remaining: list[dict[str, Any]] = []
+    trash: Path | None = None
+    moved: list[str] = []
+    for source in sources:
+        if str(source.get("id")) not in wanted:
+            remaining.append(source)
+            continue
+        for field in ("file", "transcript_file"):
+            relative = source.get(field)
+            if not isinstance(relative, str):
+                continue
+            path = (product / relative).resolve()
+            try:
+                path.relative_to(product.resolve())
+            except ValueError as exc:
+                raise OperatorError(f"{field} 路徑不可離開專案資料夾") from exc
+            if path.is_file():
+                trash = trash or _project_trash(product)
+                destination = trash / field / path.name
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                shutil.move(str(path), str(destination))
+                moved.append(relative)
+    write_json(product / "sources.json", remaining)
+    return moved
 
 
 def prompt_text(label: str, current: str) -> str:

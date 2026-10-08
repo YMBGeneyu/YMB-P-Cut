@@ -42,6 +42,24 @@ class GuiHelperTests(unittest.TestCase):
         preview.assert_called_once_with(Path("/tmp/product"),"media/a.mp4",24.0,layout="blur_fit")
         fake._open_path.assert_called_once_with(Path("/tmp/preview.jpg"))
 
+    def test_zero_version_plan_opens_result_dialog_with_rejection_reason(self):
+        with tempfile.TemporaryDirectory() as directory:
+            product=Path(directory);(product/"plans").mkdir();(product/"sources.json").write_text("[]",encoding="utf-8")
+            draft_path=product/"plans/ai_draft.json";draft={"versions":[],"rejected_versions":[{"hypothesis":"過短版本","reason_text":"片段共 4.0 秒，目標 10 秒太短"}]}
+            backend=SimpleNamespace(plan_with_ai=Mock(return_value=draft_path),load_draft=Mock(return_value=draft))
+            variable=lambda value:SimpleNamespace(get=lambda:value,set=Mock())
+            fake=SimpleNamespace(_busy=lambda:False,_save_brief=lambda quiet:{**valid_values(),"count":1},
+                key_var=variable("secret"),allow_cloud=variable(True),include_images=variable(False),remember_var=variable(False),
+                sources=Mock(),model_var=variable("mock"),max_requests=variable("3"),product=product,cancel_event=None,
+                _backend=lambda:backend,_progress_callback=Mock(),_show_draft=Mock(),_notify=Mock(),_result_dialog=Mock(),
+                status=SimpleNamespace(set=Mock()),draft_path=None,draft={})
+            fake._run=lambda _label,work,done,_failed=None:done(work())
+            with patch.object(gui,"selected_source_ids",return_value=["s"]),patch.object(gui.messagebox,"askokcancel",return_value=True):
+                gui.VideoFactoryApp._plan(fake)
+            fake._result_dialog.assert_called_once()
+            self.assertIn("淘汰 1 支",fake._result_dialog.call_args.args[1])
+            self.assertIn("太短",fake._result_dialog.call_args.kwargs["reasons"][0])
+
     def test_validate_brief_excludes_secrets_and_cloud_consent(self):
         values=valid_values()|{"api_key":"sk-secret","allow_cloud":True,"include_images":True}
         brief=gui.validate_brief(values)
@@ -111,7 +129,9 @@ class GuiHelperTests(unittest.TestCase):
     @unittest.skipUnless(os.environ.get("VIDEO_FACTORY_GUI_SMOKE")=="1","需要 macOS GUI session")
     def test_real_tk_window_constructs(self):
         app=gui.VideoFactoryApp(); app.update_idletasks()
-        self.assertEqual(len(app.tabs.tabs()),4); app.destroy()
+        self.assertEqual(len(app.tabs.tabs()),5)
+        self.assertIn("專案首頁",[app.tabs.tab(tab,"text") for tab in app.tabs.tabs()])
+        app.destroy()
 
 
 if __name__=="__main__": unittest.main()

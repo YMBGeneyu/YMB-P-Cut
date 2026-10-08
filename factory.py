@@ -23,6 +23,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+import workflow_status
+
 
 CTA_SECONDS = 3.0
 MINIMUM_FILL_RATIO = 0.70
@@ -317,7 +319,8 @@ def _to_traditional_chinese(value: str) -> str:
 
 
 def transcribe(root: Path, source_ids: list[str] | None = None, force: bool = False,
-               model: str | None = None, product_terms: list[str] | None = None) -> dict[str, Any]:
+               model: str | None = None, product_terms: list[str] | None = None,
+               progress: Any = None) -> dict[str, Any]:
     root = Path(root).expanduser().resolve()
     config = _load_config(root)
     sources = _load_sources(root, require_media=True)
@@ -345,7 +348,11 @@ def transcribe(root: Path, source_ids: list[str] | None = None, force: bool = Fa
     child_environment = dict(os.environ)
     child_environment["PATH"] = str(Path(ffmpeg).resolve().parent) + os.pathsep + child_environment.get("PATH", "")
     report: dict[str, Any] = {"completed": [], "skipped": [], "failed": [], "needs_review": []}
-    for source in sources:
+    total_sources = len(sources)
+    for source_number, source in enumerate(sources, 1):
+        if progress:
+            progress({"message": f"轉錄第 {source_number} / {total_sources} 支：{source['id']}",
+                      "current": source_number, "total": total_sources, "unit": "支"})
         destination = _inside(root, source["transcript_file"], "transcript_file")
         if destination.exists() and not force:
             print(f"略過 {source['id']}：逐字稿已存在（不覆蓋）")
@@ -785,7 +792,7 @@ def _approved_keys(root: Path, sources: list[dict[str, Any]]) -> set[tuple[str, 
     return approved
 
 
-def render(root: Path, selected_plan: str | None) -> Path:
+def render(root: Path, selected_plan: str | None, progress: Any = None) -> Path:
     _load_config(root)
     sources = _load_sources(root, require_media=True)
     approved_keys = _approved_keys(root, sources)
@@ -863,12 +870,16 @@ def render(root: Path, selected_plan: str | None) -> Path:
     duration_cache: dict[Path, float] = {}
     seen_video_ids: set[str] = set()
     for render_number, version in enumerate(versions, 1):
+        if progress:
+            progress({"message": f"渲染第 {render_number} / {len(versions)} 支",
+                      "current": render_number, "total": len(versions), "unit": "支"})
         version_object = version if isinstance(version, dict) else {}
         record = {
             "video_id": version_object.get("video_id"),
             "export_id": f"{run_id}-{render_number:03d}",
             "ai": version_object.get("ai"),
             "status": "rendering",
+            "review_status": "pending",
             "hook": version_object.get("hook"),
             "cta": version_object.get("cta"),
             "sequence": version_object.get("sequence"),
@@ -1067,6 +1078,14 @@ def render(root: Path, selected_plan: str | None) -> Path:
         _write_json(manifest_path, manifest)
     successes = sum(item["status"] == "rendered" for item in manifest["videos"])
     failures = len(manifest["videos"]) - successes
+    workflow_status.append_history(root, {
+        "operation": "render",
+        "condition_summary": {"plan_file": _relative(root, plan_path), "layout": layout,
+                              "subtitle_mode": subtitle_mode},
+        "requested_count": len(versions), "output_count": successes,
+        "request_count": 0, "token_count": 0, "failed_count": failures,
+        "manifest_file": _relative(root, manifest_path),
+    })
     print(f"渲染完成：成功 {successes}，失敗 {failures}")
     print(f"紀錄檔：{manifest_path}")
     if failures:

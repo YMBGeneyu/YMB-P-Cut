@@ -47,8 +47,9 @@ class FakeClient:
             body = [ids[0]]
         if self.mode == "short_video":
             body = []
+        claims = [] if self.mode == "missing_claim" else ["C001"]
         return {"versions": [{"core_theme_id": "T1", "hypothesis": "清楚呈現使用情境", "hook_clip_id": ids[0],
-                              "body_clip_ids": body, "claim_ids": ["C001"], "reason": "逐字稿有足夠脈絡"}],
+                              "body_clip_ids": body, "claim_ids": claims, "reason": "逐字稿有足夠脈絡"}],
                 "shortfall_reason": None, "_usage": {"output_tokens": 20}}
 
 
@@ -119,7 +120,32 @@ class AIWorkflowTests(unittest.TestCase):
         brief = dict(self.brief, forbidden_claims=["第一段原音"])
         with mock.patch.object(ai_workflow, "client_factory", FakeClient):
             path = ai_workflow.plan_with_ai(self.product, brief, "secret", "gpt-test", True)
-        self.assertEqual(ai_workflow.load_draft(path)["versions"], [])
+        draft=ai_workflow.load_draft(path)
+        self.assertEqual(draft["versions"], [])
+        self.assertEqual(draft["rejected_versions"][0]["reason"],"forbidden_term")
+
+    def test_missing_claim_records_rejection_reason(self):
+        FakeClient.mode="missing_claim"
+        with mock.patch.object(ai_workflow,"client_factory",FakeClient):
+            path=ai_workflow.plan_with_ai(self.product,self.brief,"secret","gpt-test",True)
+        draft=ai_workflow.load_draft(path)
+        self.assertEqual(draft["versions"],[])
+        self.assertEqual(draft["rejected_versions"][0]["reason"],"claim_missing")
+
+    def test_overlapping_candidate_records_ratio_and_reason(self):
+        class OverlapClient(FakeClient):
+            def complete(self,**kwargs):
+                result=super().complete(**kwargs)
+                if kwargs["name"]=="video_versions":
+                    second=dict(result["versions"][0]);second["hypothesis"]="另一個測試假設"
+                    result["versions"].append(second)
+                return result
+        with mock.patch.object(ai_workflow,"client_factory",OverlapClient):
+            path=ai_workflow.plan_with_ai(self.product,dict(self.brief,count=2),"secret","gpt-test",True)
+        draft=ai_workflow.load_draft(path)
+        self.assertEqual(len(draft["versions"]),1)
+        rejected=next(item for item in draft["rejected_versions"] if item["reason"]=="source_overlap")
+        self.assertEqual(rejected["overlap_ratio"],1.0)
 
     def test_cloud_consent_is_required_before_client_creation(self):
         with mock.patch.object(ai_workflow, "client_factory", side_effect=AssertionError("must not construct client")):
@@ -197,6 +223,7 @@ class AIWorkflowTests(unittest.TestCase):
             draft_path = ai_workflow.plan_with_ai(self.product, self.brief, "secret", "gpt-test", True)
         draft = ai_workflow.load_draft(draft_path)
         self.assertEqual(draft["versions"], [])
+        self.assertEqual(draft["rejected_versions"][0]["reason"],"duration_too_short")
         self.assertIn("只有 0 支", draft["shortfall_reason"])
 
     def test_http_error_redacts_api_key(self):

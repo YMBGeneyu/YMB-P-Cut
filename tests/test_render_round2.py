@@ -147,10 +147,10 @@ class RenderRound2Tests(unittest.TestCase):
 
         with mock.patch.object(factory, "_require_program", side_effect=lambda name: f"/fake/{name}"), \
              mock.patch.object(factory.subprocess, "run", side_effect=fake_run):
-            report = factory.transcribe(self.root)
+            report = factory.transcribe(self.root, model="medium")
         self.assertEqual(report["completed"], ["good"])
         self.assertEqual(report["failed"][0]["source_id"], "bad")
-        self.assertEqual(report["needs_review"], [{"source_id": "good", "count": 1}])
+        self.assertEqual(report["needs_review"], [])
 
     def test_per_clip_loudness_reduces_large_level_difference_without_silencing_tail(self) -> None:
         quiet = self.root / "media/quiet.mp4"

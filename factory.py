@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any
 
 import workflow_status
+import transcript_tools
 
 
 CTA_SECONDS = 3.0
@@ -180,7 +181,7 @@ def init_product(root: Path) -> None:
         "font_family": font_family,
         "music_file": None,
         "music_volume": 0.10,
-        "transcription_model": "base",
+        "transcription_model": "large-v3-turbo-mlx",
         "product_terms": [],
         "subtitle_mode": "bottom",
         "subtitle_size": 54,
@@ -213,7 +214,7 @@ def _require_program(name: str) -> str:
 
 
 def _whisper_transcript_segments(raw_segments: list[Any]) -> list[dict[str, Any]]:
-    """Create review-sized segments using Whisper's own word timestamps."""
+    """Create 3–15 second units ending only at punctuation or a real pause."""
     flattened_words: list[dict[str, Any]] = []
     for raw_segment in raw_segments:
         if not isinstance(raw_segment, dict):
@@ -229,7 +230,7 @@ def _whisper_transcript_segments(raw_segments: list[Any]) -> list[dict[str, Any]
             if math.isfinite(start) and math.isfinite(end) and start >= 0 and end > start and text:
                 flattened_words.append({
                     "start": start, "end": end, "word": text, "indivisible": True,
-                    "needs_review": end - start > 8.0,
+                    "needs_review": end - start > 15.0,
                 })
             continue
         for word in words:
@@ -247,22 +248,24 @@ def _whisper_transcript_segments(raw_segments: list[Any]) -> list[dict[str, Any]
     chunks: list[dict[str, Any]] = []
     pending: list[dict[str, Any]] = []
 
-    def finish_pending() -> None:
+    def finish_pending(boundary_reason: str | None = None) -> None:
         if not pending:
             return
         text = "".join(str(item["word"]) for item in pending).strip()
         if text:
-            chunks.append({
+            chunk = {
                 "start": round(float(pending[0]["start"]), 3),
                 "end": round(float(pending[-1]["end"]), 3),
                 "text": text,
                 "approved": False,
-            })
+            }
+            if boundary_reason:chunk["boundary_reason"] = boundary_reason
+            chunks.append(chunk)
         pending.clear()
 
     for index, word in enumerate(flattened_words):
         if word.get("indivisible"):
-            finish_pending()
+            finish_pending("source_segment")
             if word.get("needs_review"):
                 chunks.append({
                     "start": round(float(word["start"]), 3),
@@ -270,17 +273,12 @@ def _whisper_transcript_segments(raw_segments: list[Any]) -> list[dict[str, Any]
                     "text": str(word["word"]).strip(),
                     "approved": False,
                     "needs_review": True,
-                    "review_reason": "片段超過 8 秒且缺少 word timestamps；需重新轉錄，未推測文字內部時間",
+                    "review_reason": "片段超過 15 秒且缺少 word timestamps；需重新轉錄，未推測文字內部時間",
                 })
             else:
                 pending.append(word)
-                finish_pending()
+                finish_pending("source_segment")
             continue
-        # Cut before adding the next complete word when it would push this
-        # review unit past eight seconds.  Word timestamp boundaries are never
-        # invented or split.
-        if pending and float(word["end"]) - float(pending[0]["start"]) > 8.0:
-            finish_pending()
         pending.append(word)
         duration = float(pending[-1]["end"]) - float(pending[0]["start"])
         text = "".join(str(item["word"]) for item in pending).strip()
@@ -289,22 +287,40 @@ def _whisper_transcript_segments(raw_segments: list[Any]) -> list[dict[str, Any]
         pause_after = (
             next_word is not None
             and not next_word.get("indivisible")
-            and float(next_word["start"]) - float(word["end"]) >= 0.65
+            and float(next_word["start"]) - float(word["end"]) >= 0.4
         )
-        if (duration >= 2.0 and clause_end) or (duration >= 1.0 and pause_after):
-            finish_pending()
-    finish_pending()
+        source_end = next_word is None or next_word.get("indivisible")
+        if duration >= 3.0 and (clause_end or pause_after or source_end):
+            reason = "punctuation" if clause_end else "pause" if pause_after else "source_end"
+            finish_pending(reason)
+    finish_pending("source_end")
 
     # A very short tail is clearer when kept with the preceding subtitle.
-    if len(chunks) >= 2 and chunks[-1]["end"] - chunks[-1]["start"] < 2.0:
+    if len(chunks) >= 2 and chunks[-1]["end"] - chunks[-1]["start"] < 3.0:
         tail = chunks.pop()
         previous = chunks[-1]
-        if tail["start"] >= previous["end"] and tail["end"] - previous["start"] <= 8.0:
+        if tail["start"] >= previous["end"] and tail["end"] - previous["start"] <= 15.0:
             previous["end"] = tail["end"]
             previous["text"] = (previous["text"] + tail["text"]).strip()
         else:
             chunks.append(tail)
+    for chunk in chunks:
+        duration = float(chunk["end"]) - float(chunk["start"])
+        if duration > 15.0 and not chunk.get("needs_review"):
+            chunk["needs_review"] = True
+            chunk["review_reason"] = "15 秒內沒有句末或 0.4 秒停頓；保留真實時間並交由人工處理"
     return chunks
+
+
+def transcription_model_download_required(model: str) -> bool:
+    selected = str(model).strip()
+    app = Path(__file__).resolve().parent
+    if selected in {"small", "medium", "base"}:
+        return not (app / "models" / f"{selected}.pt").is_file()
+    if selected == "large-v3-turbo-mlx":
+        cache = Path.home() / ".cache" / "huggingface" / "hub" / "models--mlx-community--whisper-large-v3-turbo"
+        return not cache.is_dir() or not any(cache.glob("snapshots/*"))
+    return True
 
 
 def _to_traditional_chinese(value: str) -> str:
@@ -334,11 +350,13 @@ def transcribe(root: Path, source_ids: list[str] | None = None, force: bool = Fa
         if unknown:
             raise FactoryError(f"找不到來源 id：{', '.join(sorted(unknown))}")
         sources = [source for source in sources if source["id"] in requested]
-    whisper = _require_program("whisper")
     ffmpeg = _require_program("ffmpeg")
     selected_model = (model or str(config.get("transcription_model", "base"))).strip()
     if not selected_model or not re.fullmatch(r"[A-Za-z0-9._-]+", selected_model):
         raise FactoryError("轉錄模型名稱無效")
+    if selected_model not in {"base", "small", "medium", "large-v3-turbo-mlx"}:
+        raise FactoryError("轉錄模型必須是 base、small、medium 或 large-v3-turbo-mlx")
+    whisper = _require_program("mlx_whisper" if selected_model == "large-v3-turbo-mlx" else "whisper")
     whisper_model = Path(__file__).resolve().parent / "models" / f"{selected_model}.pt"
     model_argument = str(whisper_model) if whisper_model.is_file() else selected_model
     terms = product_terms if product_terms is not None else config.get("product_terms", [])
@@ -347,7 +365,7 @@ def transcribe(root: Path, source_ids: list[str] | None = None, force: bool = Fa
     initial_prompt = "、".join(term.strip() for term in terms if term.strip())
     child_environment = dict(os.environ)
     child_environment["PATH"] = str(Path(ffmpeg).resolve().parent) + os.pathsep + child_environment.get("PATH", "")
-    report: dict[str, Any] = {"completed": [], "skipped": [], "failed": [], "needs_review": []}
+    report: dict[str, Any] = {"completed": [], "skipped": [], "failed": [], "needs_review": [], "glossary_replacements": 0}
     total_sources = len(sources)
     for source_number, source in enumerate(sources, 1):
         if progress:
@@ -361,14 +379,19 @@ def transcribe(root: Path, source_ids: list[str] | None = None, force: bool = Fa
         try:
             media = _inside(root, source["file"], "來源影片", must_exist=True)
             with tempfile.TemporaryDirectory(prefix="video-factory-whisper-") as temporary:
-                command = [
-                    whisper, str(media), "--language", "Chinese", "--model", model_argument,
-                    "--model_dir", str(Path(__file__).resolve().parent / "models"), "--device", "cpu",
-                    "--fp16", "False", "--output_format", "json", "--word_timestamps", "True",
-                    "--output_dir", temporary,
-                ]
-                if initial_prompt:
-                    command.extend(["--initial_prompt", initial_prompt])
+                if selected_model == "large-v3-turbo-mlx":
+                    command = [whisper, str(media), "--language", "zh", "--model", "mlx-community/whisper-large-v3-turbo",
+                               "--output-name", media.stem, "--output-format", "json", "--word-timestamps", "True",
+                               "--output-dir", temporary]
+                    if initial_prompt:command.extend(["--initial-prompt", initial_prompt])
+                else:
+                    command = [
+                        whisper, str(media), "--language", "Chinese", "--model", model_argument,
+                        "--model_dir", str(Path(__file__).resolve().parent / "models"), "--device", "cpu",
+                        "--fp16", "False", "--output_format", "json", "--word_timestamps", "True",
+                        "--output_dir", temporary,
+                    ]
+                    if initial_prompt:command.extend(["--initial_prompt", initial_prompt])
                 print(f"本機轉錄：{source['id']}")
                 result = subprocess.run(command, capture_output=True, text=True, env=child_environment)
                 if result.returncode != 0:
@@ -384,6 +407,8 @@ def transcribe(root: Path, source_ids: list[str] | None = None, force: bool = Fa
                     raise FactoryError("whisper 未產生可用逐字稿")
                 for item in transcript:
                     item["text"] = _to_traditional_chinese(str(item.get("text", "")))
+                transcript, correction_count = transcript_tools.apply_to_rows(transcript, transcript_tools.load_glossary(root))
+                report["glossary_replacements"] += correction_count
                 if destination.exists():
                     backup_dir = root / "transcripts" / "backups"
                     backup_dir.mkdir(parents=True, exist_ok=True)
@@ -627,11 +652,13 @@ def _subtitle_chunks(value: str, line_chars: int = 14, max_lines: int = 2) -> li
 
 def _write_ass(path: Path, sequence: list[dict[str, Any]], cta: str, font_name: str,
                subtitle_mode: str = "bottom", subtitle_size: int = 54,
-               cta_size: int = 54) -> None:
+               cta_size: int = 54, opening_card: str = "", hook_card_size: int = 72) -> None:
     if subtitle_mode not in {"bottom", "top", "off"}:
         raise FactoryError("字幕模式必須是 bottom、top 或 off")
-    if not 20 <= int(subtitle_size) <= 120 or not 20 <= int(cta_size) <= 120:
-        raise FactoryError("字幕與 CTA 大小必須介於 20 到 120")
+    if not all(20 <= int(value) <= 120 for value in (subtitle_size, cta_size, hook_card_size)):
+        raise FactoryError("字幕、CTA 與開頭大字卡大小必須介於 20 到 120")
+    if len(str(opening_card).strip()) > 16:
+        raise FactoryError("開頭大字卡不可超過 16 字")
     content_duration = sum(float(item["duration"]) for item in sequence)
     subtitle_alignment = 8 if subtitle_mode == "top" else 2
     subtitle_margin = 300 if subtitle_mode == "top" else 360
@@ -649,6 +676,7 @@ def _write_ass(path: Path, sequence: list[dict[str, Any]], cta: str, font_name: 
         "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
         f"Style: Default,{font_name},{int(subtitle_size)},&H00FFFFFF,&H000000FF,&H00101010,&H90000000,-1,0,0,0,100,100,0,0,1,4,1,{subtitle_alignment},120,120,{subtitle_margin},1",
         f"Style: CTA,{font_name},{int(cta_size)},&H00FFFFFF,&H000000FF,&H00303030,&HC0000000,-1,0,0,0,100,100,0,0,3,3,0,{cta_alignment},140,140,{cta_margin},1",
+        f"Style: HookCard,{font_name},{int(hook_card_size)},&H00FFFFFF,&H000000FF,&H00101010,&HC0000000,-1,0,0,0,100,100,0,0,3,4,1,8,100,100,180,1",
         "",
         "[Events]",
         "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
@@ -668,6 +696,8 @@ def _write_ass(path: Path, sequence: list[dict[str, Any]], cta: str, font_name: 
         cursor = end
     cta_start = max(0.0, content_duration - CTA_SECONDS)
     lines.append(f"Dialogue: 1,{_ass_time(cta_start)},{_ass_time(content_duration)},CTA,,0,0,0,,{_ass_text(cta)}")
+    if str(opening_card).strip():
+        lines.append(f"Dialogue: 2,{_ass_time(0)},{_ass_time(min(3.0, content_duration))},HookCard,,0,0,0,,{_ass_text(str(opening_card).strip())}")
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
@@ -826,8 +856,9 @@ def render(root: Path, selected_plan: str | None, progress: Any = None) -> Path:
     try:
         subtitle_size = int(settings.get("subtitle_size", 54))
         cta_size = int(settings.get("cta_size", 54))
+        hook_card_size = int(settings.get("hook_card_size", 72))
     except (TypeError, ValueError) as exc:
-        raise FactoryError("字幕與 CTA 大小必須是整數") from exc
+        raise FactoryError("字幕、CTA 與開頭大字卡大小必須是整數") from exc
     try:
         music_volume = float(settings.get("music_volume", 0.10))
     except (TypeError, ValueError) as exc:
@@ -857,6 +888,7 @@ def render(root: Path, selected_plan: str | None, progress: Any = None) -> Path:
                 "content_alignment": subtitle_mode,
                 "subtitle_size": subtitle_size,
                 "cta_size": cta_size,
+                "hook_card_size": hook_card_size,
                 "characters_per_line": 14,
                 "maximum_lines_per_event": 2,
                 "scope": "generic 9:16 safe margins; platform overlays vary",
@@ -881,6 +913,7 @@ def render(root: Path, selected_plan: str | None, progress: Any = None) -> Path:
             "status": "rendering",
             "review_status": "pending",
             "hook": version_object.get("hook"),
+            "opening_card": version_object.get("opening_card"),
             "cta": version_object.get("cta"),
             "sequence": version_object.get("sequence"),
             "timeline": None,
@@ -975,7 +1008,8 @@ def render(root: Path, selected_plan: str | None, progress: Any = None) -> Path:
             ass_path = output_dir / f"{safe_filename}.ass"
             _write_ass(ass_path, sequence, str(version.get("cta", "")), font_name,
                        subtitle_mode=subtitle_mode, subtitle_size=subtitle_size,
-                       cta_size=cta_size)
+                       cta_size=cta_size, opening_card=str(version.get("opening_card", "")),
+                       hook_card_size=hook_card_size)
             # libavfilter's nested quoting cannot represent every macOS path
             # reliably (notably a literal apostrophe). Keep the review copy in
             # the product folder, but feed FFmpeg an ASCII-only staging path.

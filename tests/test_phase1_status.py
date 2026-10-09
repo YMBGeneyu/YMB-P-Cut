@@ -165,7 +165,7 @@ class Phase1StatusTests(unittest.TestCase):
         with mock.patch.object(factory, "_require_program", side_effect=lambda name: f"/fake/{name}"), \
              mock.patch.object(factory, "_to_traditional_chinese", side_effect=lambda value: value), \
              mock.patch.object(factory.subprocess, "run", side_effect=fake_run):
-            factory.transcribe(self.project, progress=events.append)
+            factory.transcribe(self.project, model="medium", progress=events.append)
         self.assertEqual(events[0]["current"], 1)
         self.assertEqual(events[0]["total"], 1)
         self.assertEqual(events[0]["unit"], "支")

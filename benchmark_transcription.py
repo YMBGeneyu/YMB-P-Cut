@@ -46,7 +46,7 @@ def _run(command: list[str]) -> tuple[float, subprocess.CompletedProcess[str]]:
 
 def benchmark(audio: Path, output: Path, reference: Path | None,
               whisper_cli: Path, mlx_cli: Path | None,
-              initial_prompt: str) -> Path:
+              initial_prompt: str, model_cache: Path | None = None) -> Path:
     output.mkdir(parents=True,exist_ok=True)
     reference_text=reference.read_text(encoding="utf-8") if reference else None
     report={"created_at":datetime.now().astimezone().isoformat(timespec="seconds"),
@@ -55,7 +55,7 @@ def benchmark(audio: Path, output: Path, reference: Path | None,
     for label,engine,model in configurations:
         model_dir=output/label;model_dir.mkdir(exist_ok=True)
         command=[str(whisper_cli),str(audio),"--language","Chinese","--model",model,
-                 "--model_dir",str(output/"models"),"--device","cpu","--fp16","False",
+                 "--model_dir",str(model_cache or output/"models"),"--device","cpu","--fp16","False",
                  "--word_timestamps","True","--output_format","json","--output_dir",str(model_dir)]
         if initial_prompt:command.extend(["--initial_prompt",initial_prompt])
         elapsed,result=_run(command)
@@ -95,8 +95,9 @@ def main() -> int:
     parser.add_argument("--whisper-cli",type=Path,default=Path(sys.executable).parent/"whisper")
     parser.add_argument("--mlx-cli",type=Path)
     parser.add_argument("--initial-prompt",default="益生菌、孕期、私密處")
+    parser.add_argument("--model-cache",type=Path,help="small/medium .pt 共用快取資料夾")
     args=parser.parse_args()
-    print(benchmark(args.audio,args.output,args.reference,args.whisper_cli,args.mlx_cli,args.initial_prompt))
+    print(benchmark(args.audio,args.output,args.reference,args.whisper_cli,args.mlx_cli,args.initial_prompt,args.model_cache))
     return 0
 
 

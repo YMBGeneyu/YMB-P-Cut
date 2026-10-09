@@ -41,6 +41,7 @@ sys.modules.setdefault("factory", factory)
 operator = _module("video_factory_workflow_operator", "workflow_operator.py")
 project_store = _module("video_factory_project_store", "project_store.py")
 workflow_status = _module("video_factory_workflow_status", "workflow_status.py")
+transcript_tools = _module("video_factory_transcript_tools", "transcript_tools.py")
 
 
 def clean_lines(value: str) -> list[str]:
@@ -70,13 +71,15 @@ def validate_brief(values: dict[str, Any]) -> dict[str, Any]:
     if subtitle_mode not in SUBTITLE_MODES.values(): raise ValueError("請選擇有效字幕模式。")
     try:
         subtitle_size,cta_size=int(values.get("subtitle_size",54)),int(values.get("cta_size",54))
+        hook_card_size=int(values.get("hook_card_size",72))
     except (TypeError,ValueError) as exc: raise ValueError("字幕與 CTA 大小須為整數。") from exc
-    if not 20<=subtitle_size<=120 or not 20<=cta_size<=120: raise ValueError("字幕與 CTA 大小須介於 20 到 120。")
+    if not all(20<=value<=120 for value in (subtitle_size,cta_size,hook_card_size)): raise ValueError("字幕、CTA 與開頭大字卡大小須介於 20 到 120。")
     brief.update({
         "layout": layout,
         "subtitle_mode": subtitle_mode,
         "subtitle_size": subtitle_size,
         "cta_size": cta_size,
+        "hook_card_size": hook_card_size,
         "target_seconds": seconds,
         "count": count,
         "approved_claims": clean_lines(str(values.get("approved_claims", ""))),
@@ -193,6 +196,7 @@ class VideoFactoryApp(tk.Tk):
         self.progress_text = tk.StringVar(value="")
         self.elapsed_text = tk.StringVar(value="")
         self.work_started_at: float | None = None
+        self.render_started_at: float | None = None
         self.output_rows: dict[str, dict[str, Any]] = {}
         self._make_ui()
         self.after(80, self._drain_queue)
@@ -264,12 +268,19 @@ class VideoFactoryApp(tk.Tk):
 
     def _media_ui(self) -> None:
         self._guide(self.media_tab,"media")
+        options=ttk.Frame(self.media_tab);options.pack(fill="x",pady=(0,8))
+        ttk.Label(options,text="轉錄模型").pack(side="left")
+        self.transcription_model=tk.StringVar(value="large-v3-turbo-mlx")
+        ttk.Combobox(options,textvariable=self.transcription_model,values=("small","medium","large-v3-turbo-mlx"),state="readonly",width=24).pack(side="left",padx=6)
+        ttk.Button(options,text="管理詞彙表…",command=self._manage_glossary).pack(side="left",padx=8)
+        ttk.Label(options,text="首次使用模型會先提示下載；公司影片不會因此上傳。",foreground="#555555").pack(side="left")
         buttons = ttk.Frame(self.media_tab); buttons.pack(fill="x", pady=(0, 8))
         self.import_file_button=ttk.Button(buttons, text="匯入影片…", command=self._import_files,style="Primary.TButton"); self.import_file_button.pack(side="left")
         self.import_folder_button=ttk.Button(buttons, text="匯入資料夾…", command=self._import_folder); self.import_folder_button.pack(side="left", padx=6)
         self.transcribe_button=ttk.Button(buttons, text="本機轉錄", command=self._transcribe,style="Primary.TButton"); self.transcribe_button.pack(side="left")
         self.transcribe_reason=tk.StringVar(value="");ttk.Label(buttons,textvariable=self.transcribe_reason,foreground="#9a5b00").pack(side="left",padx=6)
         ttk.Button(buttons, text="重新轉錄選取來源", command=self._retranscribe).pack(side="left",padx=4)
+        ttk.Button(buttons, text="重新轉錄全部", command=self._retranscribe_all).pack(side="left",padx=4)
         ttk.Button(buttons,text="刪除選取逐字稿",command=self._delete_transcript).pack(side="left",padx=4)
         ttk.Button(buttons,text="移除選取素材",command=self._remove_source).pack(side="left",padx=4)
         ttk.Button(buttons, text="修正字幕…", command=self._edit_transcript).pack(side="left",padx=6)
@@ -301,10 +312,11 @@ class VideoFactoryApp(tk.Tk):
         self.brief_vars["subtitle_mode"]=tk.StringVar(value="下方字幕")
         ttk.Combobox(form,textvariable=self.brief_vars["subtitle_mode"],values=list(SUBTITLE_MODES),state="readonly").grid(row=len(fields)+2,column=1,sticky="ew",padx=8)
         size_row=ttk.Frame(form); size_row.grid(row=len(fields)+3,column=1,sticky="w",padx=8,pady=3)
-        self.brief_vars["subtitle_size"]=tk.StringVar(value="54"); self.brief_vars["cta_size"]=tk.StringVar(value="54")
+        self.brief_vars["subtitle_size"]=tk.StringVar(value="54"); self.brief_vars["cta_size"]=tk.StringVar(value="54"); self.brief_vars["hook_card_size"]=tk.StringVar(value="72")
         ttk.Label(form,text="字體大小").grid(row=len(fields)+3,column=0,sticky="w")
         ttk.Label(size_row,text="字幕").pack(side="left"); ttk.Spinbox(size_row,from_=20,to=120,textvariable=self.brief_vars["subtitle_size"],width=6).pack(side="left",padx=(4,12))
         ttk.Label(size_row,text="CTA").pack(side="left"); ttk.Spinbox(size_row,from_=20,to=120,textvariable=self.brief_vars["cta_size"],width=6).pack(side="left",padx=4)
+        ttk.Label(size_row,text="開頭大字卡").pack(side="left",padx=(12,0)); ttk.Spinbox(size_row,from_=20,to=120,textvariable=self.brief_vars["hook_card_size"],width=6).pack(side="left",padx=4)
         form.columnconfigure(1,weight=1)
         text_frame=ttk.Frame(self.brief_tab); text_frame.pack(fill="both",expand=True,pady=8)
         ttk.Label(text_frame,text="核准說法（每行一項）").grid(row=0,column=0,sticky="w")
@@ -352,11 +364,12 @@ class VideoFactoryApp(tk.Tk):
         ttk.Button(actions,text="重新開啟草稿…",command=self._open_draft).pack(side="left",padx=6)
         ttk.Button(actions,text="重新輸出已核准計畫…",command=self._rerender_plan).pack(side="left")
         ttk.Button(actions,text="開啟成品資料夾",command=lambda:self._open_path(operator.latest_render_directory(self.product))).pack(side="right")
-        cols=("video_id","core_theme","hypothesis","hook","seconds")
+        cols=("video_id","core_theme","hypothesis","hook","opening_card","seconds")
         self.versions=ttk.Treeview(self.output_tab,columns=cols,show="headings",selectmode="extended")
-        for col,label,width in (("video_id","影片 ID",130),("core_theme","核心主題",170),("hypothesis","測試假設",260),("hook","Hook",330),("seconds","秒數",70)):
+        for col,label,width in (("video_id","影片 ID",110),("core_theme","核心主題",130),("hypothesis","測試假設",210),("hook","Hook",250),("opening_card","開頭大字卡",150),("seconds","秒數",60)):
             self.versions.heading(col,text=label); self.versions.column(col,width=width,anchor="w")
         self.versions.pack(fill="both",expand=True)
+        ttk.Button(self.output_tab,text="修改選取版本的大字卡…",command=self._edit_opening_card).pack(anchor="w",pady=4)
         ttk.Label(self.output_tab,text="可選模糊背景或中央裁切；構圖預覽僅顯示開頭片段，不含字幕。成片保留原聲，可選配樂並加入字幕；目前統一輸出 1080×1920 MP4。本版本不提供 AI 配音。",wraplength=950).pack(anchor="w",pady=(8,0))
 
     def _go_workflow_step(self,index: int) -> None:
@@ -445,14 +458,23 @@ class VideoFactoryApp(tk.Tk):
         threading.Thread(target=workflow_status.notify_macos,args=(title,message),daemon=True).start()
 
     def _result_dialog(self,title: str,summary: str,reasons: list[str]|None=None,folder: Path|None=None) -> None:
-        window=tk.Toplevel(self);window.title(title);window.geometry("640x360");window.transient(self);window.grab_set()
+        window=tk.Toplevel(self);window.title(title);window.geometry("640x250");window.transient(self);window.grab_set()
         ttk.Label(window,text=summary,font=("TkDefaultFont",15,"bold"),wraplength=590).pack(anchor="w",padx=18,pady=(18,10))
-        details="\n".join(f"• {reason}" for reason in (reasons or [])) or "沒有其他原因。"
-        text=tk.Text(window,height=10,wrap="word");text.insert("1.0",details);text.configure(state="disabled");text.pack(fill="both",expand=True,padx=18,pady=6)
+        preview="沒有其他原因。" if not reasons else f"共有 {len(reasons)} 項明細；按「查看原因」可閱讀完整內容。"
+        ttk.Label(window,text=preview,wraplength=590).pack(anchor="w",padx=18,pady=6)
         actions=ttk.Frame(window);actions.pack(fill="x",padx=18,pady=12)
         if folder:ttk.Button(actions,text="開啟成品資料夾",command=lambda:(self._open_path(folder),window.destroy()),style="Primary.TButton").pack(side="left")
-        ttk.Button(actions,text="查看原因",command=lambda:text.focus_set()).pack(side="left",padx=8)
+        ttk.Button(actions,text="查看原因",command=lambda:self._reason_window(title,reasons or [])).pack(side="left",padx=8)
         ttk.Button(actions,text="關閉",command=window.destroy).pack(side="right")
+
+    def _reason_window(self,title: str,reasons: list[str]) -> None:
+        detail=tk.Toplevel(self);detail.title(f"{title}：完整明細");detail.geometry("760x520")
+        frame=ttk.Frame(detail,padding=12);frame.pack(fill="both",expand=True)
+        scroll=ttk.Scrollbar(frame);scroll.pack(side="right",fill="y")
+        text=tk.Text(frame,wrap="word",yscrollcommand=scroll.set);scroll.configure(command=text.yview)
+        text.insert("1.0","\n\n".join(f"{index}. {reason}" for index,reason in enumerate(reasons,1)) or "沒有其他原因。")
+        text.configure(state="disabled");text.pack(fill="both",expand=True)
+        ttk.Button(detail,text="關閉",command=detail.destroy).pack(pady=(0,12))
 
     def _post(self, fn: Callable[[],None]) -> None: self.ui_queue.put(fn)
     def _busy(self) -> bool: return bool(self.worker and self.worker.is_alive())
@@ -514,7 +536,12 @@ class VideoFactoryApp(tk.Tk):
     def _select_product(self) -> None:
         if self._busy(): messagebox.showinfo("工作進行中","工作完成前不能切換產品。"); self.product_combo.set(str(self.product)); return
         self.product=Path(self.product_combo.get()).resolve(); project_store.remember_project(self.product); self.draft_path=None; self.draft={}; self.versions.delete(*self.versions.get_children())
-        self.allow_cloud.set(False); self.include_images.set(False); self._refresh_sources(); self._load_brief();self._refresh_home_outputs(self.product)
+        self.allow_cloud.set(False); self.include_images.set(False)
+        try:
+            configured=str(operator.read_json(self.product/"config.json").get("transcription_model","large-v3-turbo-mlx"))
+            self.transcription_model.set(configured if configured in {"small","medium","large-v3-turbo-mlx"} else "large-v3-turbo-mlx")
+        except Exception:self.transcription_model.set("large-v3-turbo-mlx")
+        self._refresh_sources(); self._load_brief();self._refresh_home_outputs(self.product)
     def _new_product(self) -> None:
         name=simpledialog.askstring("新增專案 1/3","專案名稱（英數、底線或連字號）：",parent=self)
         if not name: return
@@ -598,7 +625,9 @@ class VideoFactoryApp(tk.Tk):
         brief_vars=getattr(self,"brief_vars",{})
         term_var=brief_vars.get("product_terms")
         terms=workflow_status.split_product_terms(term_var.get() if term_var else "")
-        self._run("本機轉錄中（資料不會上傳）…",lambda:factory.transcribe(product,product_terms=terms,progress=self._progress_callback),self._transcribe_done)
+        model=VideoFactoryApp._prepare_transcription_model(self) if hasattr(self,"transcription_model") else None
+        if model is False:return
+        self._run("本機轉錄中（資料不會上傳）…",lambda:factory.transcribe(product,model=model,product_terms=terms,progress=self._progress_callback),self._transcribe_done)
     def _transcribe_done(self, report) -> None:
         self._refresh_sources()
         if not isinstance(report,dict): return
@@ -619,18 +648,64 @@ class VideoFactoryApp(tk.Tk):
         if not ids:
             messagebox.showinfo("未選取", "請選擇要重新轉錄的來源。")
             return
-        if not messagebox.askokcancel("重新轉錄", "將重新產生詞級時間碼並切成最長8秒片段。成功後先備份舊逐字稿，再替換為未核准的新逐字稿；相關舊草稿可能失效，需要重新規劃。原片不會修改。",parent=self):
+        if not messagebox.askokcancel("重新轉錄", "將依句末或至少 0.4 秒停頓重新切成 3–15 秒片段。成功後先備份舊逐字稿，再替換為未核准的新逐字稿；相關舊草稿可能失效，需要重新規劃。原片不會修改。",parent=self):
             return
+        model=VideoFactoryApp._prepare_transcription_model(self) if hasattr(self,"transcription_model") else None
+        if model is False:return
         product=self.product
         brief_vars=getattr(self,"brief_vars",{})
         term_var=brief_vars.get("product_terms")
         terms=workflow_status.split_product_terms(term_var.get() if term_var else "")
         def work():
             kwargs={"source_ids":ids,"force":True}
+            if model:kwargs["model"]=model
             if terms:kwargs["product_terms"]=terms
             if hasattr(self,"_progress_callback"):kwargs["progress"]=self._progress_callback
             return factory.transcribe(product,**kwargs)
         self._run("重新轉錄選取來源…",work,self._transcribe_done)
+
+    def _prepare_transcription_model(self) -> str|None|bool:
+        model=self.transcription_model.get().strip()
+        if factory.transcription_model_download_required(model):
+            message=(f"首次使用 {model} 需要從網路下載模型，可能約數百 MB 到數 GB，耗時依網路而定。\n\n"
+                     "只會下載模型；公司影片和逐字稿不會上傳。是否繼續？")
+            if not messagebox.askokcancel("需要下載轉錄模型",message,parent=self):return False
+        try:
+            config=operator.read_json(self.product/"config.json");config["transcription_model"]=model;operator.write_json(self.product/"config.json",config)
+        except Exception as exc:
+            messagebox.showerror("無法儲存模型設定",str(exc),parent=self);return False
+        return model
+
+    def _retranscribe_all(self) -> None:
+        ids=[str(self.sources.set(item,"source_id")) for item in self.sources.get_children()]
+        if not ids:messagebox.showinfo("沒有素材","請先匯入影片。");return
+        self.sources.selection_set(self.sources.get_children())
+        self._retranscribe()
+
+    def _manage_glossary(self) -> None:
+        glossary=transcript_tools.load_glossary(self.product)
+        window=tk.Toplevel(self);window.title("專案詞彙表：錯字 → 正確");window.geometry("620x460");window.transient(self)
+        tree=ttk.Treeview(window,columns=("wrong","correct"),show="headings");tree.heading("wrong",text="錯字");tree.heading("correct",text="正確文字");tree.pack(fill="both",expand=True,padx=12,pady=12)
+        for wrong,correct in glossary.items():tree.insert("","end",values=(wrong,correct))
+        actions=ttk.Frame(window);actions.pack(fill="x",padx=12,pady=(0,12))
+        def add():
+            wrong=simpledialog.askstring("新增詞條","錯字：",parent=window)
+            if not wrong:return
+            correct=simpledialog.askstring("新增詞條","正確文字：",parent=window)
+            if correct:tree.insert("","end",values=(wrong.strip(),correct.strip()))
+        def delete():
+            for item in tree.selection():tree.delete(item)
+        def values():return {str(tree.set(item,"wrong")).strip():str(tree.set(item,"correct")).strip() for item in tree.get_children()}
+        def save(apply=False):
+            try:
+                transcript_tools.save_glossary(self.product,values())
+                result=transcript_tools.apply_to_project(self.product) if apply else None
+            except Exception as exc:messagebox.showerror("詞彙表失敗",str(exc),parent=window);return
+            if result:messagebox.showinfo("已套用",f"修改 {result['replacements']} 處，影響 {result['files_changed']} 份逐字稿；原檔已備份。",parent=window);self._refresh_sources()
+            else:messagebox.showinfo("已儲存","詞彙表已儲存；之後的新轉錄會自動套用。",parent=window)
+        ttk.Button(actions,text="新增",command=add).pack(side="left");ttk.Button(actions,text="刪除選取",command=delete).pack(side="left",padx=6)
+        ttk.Button(actions,text="套用到全部逐字稿",command=lambda:save(True),style="Primary.TButton").pack(side="right")
+        ttk.Button(actions,text="只儲存",command=lambda:save(False)).pack(side="right",padx=6)
 
     def _affected_warning(self, ids: list[str]) -> str:
         affected=operator.affected_drafts(self.product,ids)
@@ -731,7 +806,7 @@ class VideoFactoryApp(tk.Tk):
     def _load_brief(self) -> None:
         path=self.product/"brief.json"
         for key,var in self.brief_vars.items():
-            default="30" if key=="target_seconds" else "10" if key=="count" else next(iter(LAYOUTS)) if key=="layout" else "下方字幕" if key=="subtitle_mode" else "54" if key in {"subtitle_size","cta_size"} else ""
+            default="30" if key=="target_seconds" else "10" if key=="count" else next(iter(LAYOUTS)) if key=="layout" else "下方字幕" if key=="subtitle_mode" else "72" if key=="hook_card_size" else "54" if key in {"subtitle_size","cta_size"} else ""
             var.set(default)
         self.approved_text.delete("1.0","end"); self.forbidden_text.delete("1.0","end")
         if not path.is_file(): return
@@ -752,12 +827,12 @@ class VideoFactoryApp(tk.Tk):
         ready=product_validation_error(self.product) is None
         source_count=len(self.sources.get_children()) if ready else 0
         states=[str(self.sources.set(item,"state")) for item in self.sources.get_children()]
-        transcribed=any(state=="已完成" for state in states)
+        transcribed=any(workflow_status.source_state_usable(state) for state in states)
         brief_ready=(self.product/"brief.json").is_file() if ready else False
         selected_items=list(self.sources.selection())
         selected=bool(selected_items)
         selected_states=[str(self.sources.set(item,"state")) for item in selected_items]
-        selected_usable=selected and all(state=="已完成" for state in selected_states)
+        selected_usable=selected and all(workflow_status.source_state_usable(state) for state in selected_states)
         draft_ready=bool(self.draft and draft_versions(self.draft))
         completed=[ready,source_count>0,transcribed,brief_ready,selected_usable,draft_ready]
         labels=["建立專案","匯入","轉錄","填需求","選素材","AI 規劃","核准輸出"]
@@ -834,7 +909,7 @@ class VideoFactoryApp(tk.Tk):
             version_id=str(item.get("id",item.get("video_id",len(self.versions.get_children()))))
             hook_id=str(item.get("hook_clip_id",item.get("hook","")))
             hook=next((str(c.get("text","")) for c in self.draft.get("clips",[]) if str(c.get("id"))==hook_id),hook_id)
-            self.versions.insert("","end",iid=version_id,values=(version_id,item.get("core_theme",item.get("core_theme_id","")),item.get("hypothesis",""),hook,seconds))
+            self.versions.insert("","end",iid=version_id,values=(version_id,item.get("core_theme",item.get("core_theme_id","")),item.get("hypothesis",""),hook,item.get("opening_card",""),seconds))
         self._update_workflow_state()
         self.tabs.select(self.output_tab)
     def _open_draft(self) -> None:
@@ -861,10 +936,25 @@ class VideoFactoryApp(tk.Tk):
             wanted=[item.get("hook_clip_id"),*item.get("body_clip_ids",[])]
             lookup={str(c.get("id")):c for c in self.draft.get("clips",[]) if isinstance(c,dict)}
             sequence=[lookup[str(clip_id)] for clip_id in wanted if str(clip_id) in lookup]
-        lines=[f"Hook：{item.get('hook',item.get('hook_clip_id',''))}",f"測試假設：{item.get('hypothesis','')}",f"選片理由：{item.get('reason','')}",""]
+        lines=[f"Hook：{item.get('hook',item.get('hook_clip_id',''))}",f"開頭大字卡：{item.get('opening_card','')}",f"測試假設：{item.get('hypothesis','')}",f"選片理由：{item.get('reason','')}",""]
+        assignments=item.get("cell_assignments",[])
+        if isinstance(assignments,list):
+            for cell in assignments:
+                if isinstance(cell,dict):lines.append(f"{cell.get('role','')}：{cell.get('clip_id','')} — {cell.get('reason','')}")
+            lines.append("")
         for clip in sequence if isinstance(sequence,list) else []:
             lines.append(f"{clip.get('source_id','')}  {clip.get('start','')}–{clip.get('end','')}s\n{clip.get('text','')}\n宣稱依據：{clip.get('claim_id',clip.get('claim_ref','—'))}")
         messagebox.showinfo("腳本與來源細節","\n\n".join(lines),parent=self)
+
+    def _edit_opening_card(self) -> None:
+        item=self._version()
+        if not item or not self.draft_path:messagebox.showinfo("未選取","請先選一個腳本。");return
+        text=simpledialog.askstring("修改開頭大字卡","限 16 字，且只能改寫 Hook 已說過的內容：",initialvalue=str(item.get("opening_card","")),parent=self)
+        if text is None:return
+        try:
+            self._backend().update_opening_card(self.draft_path,str(item.get("id")),text)
+            self.draft=self._backend().load_draft(self.draft_path);self._show_draft()
+        except Exception as exc:messagebox.showerror("無法修改",str(exc),parent=self)
     def _open_source(self) -> None:
         item=self._version()
         if not item:return
@@ -907,7 +997,7 @@ class VideoFactoryApp(tk.Tk):
             plan=backend.approve_draft(product,draft_path,ids)
             if self.cancel_event.is_set(): raise RuntimeError("已取消，尚未開始渲染。")
             return factory.render(product,str(Path(plan).resolve().relative_to(product.resolve())),progress=self._progress_callback)
-        self._run("核准並在本機渲染…",work,self._render_done,self._render_failed)
+        self.render_started_at=time.time();self._run("核准並在本機渲染…",work,self._render_done,self._render_failed)
 
     def _render_done(self,path: Path|str) -> None:
         manifest_path=Path(path);manifest=operator.read_json(manifest_path)
@@ -918,16 +1008,22 @@ class VideoFactoryApp(tk.Tk):
         self.status.set(f"渲染完成：{passed} 支，{datetime.now().strftime('%H:%M')}")
         self._refresh_home_outputs(self.product);self._notify("YMB P-Cut 渲染完成",summary)
         self._result_dialog("渲染完成",summary,reasons=failed,folder=manifest_path.parent)
+        self.render_started_at=None
 
     def _render_failed(self,error: Exception) -> None:
         reasons=[str(error)];folder=None
         try:
-            folder=operator.latest_render_directory(self.product);manifest=operator.read_json(folder/"manifest.json")
+            folder=operator.latest_render_directory(self.product)
+            if self.render_started_at and (folder/"manifest.json").stat().st_mtime+1 < self.render_started_at:raise ValueError("本次沒有建立 manifest")
+            manifest=operator.read_json(folder/"manifest.json")
             records=manifest.get("videos",[]) if isinstance(manifest,dict) else []
             detailed=[str(item.get("error")) for item in records if isinstance(item,dict) and item.get("error")]
             if detailed:reasons=detailed
+            summary=workflow_status.render_result_summary(records)
+            self._result_dialog("渲染完成",summary["text"],reasons=reasons,folder=folder);self.render_started_at=None;return
         except Exception:pass
-        self._result_dialog("渲染未完成",f"渲染未完成：{len(reasons)} 項原因。",reasons=reasons,folder=folder)
+        self._result_dialog("渲染未完成",f"成功 0 支、失敗 {len(reasons)} 支",reasons=reasons,folder=folder)
+        self.render_started_at=None
     def _rerender_plan(self) -> None:
         if self._busy(): messagebox.showinfo("工作進行中","請先等待或取消目前工作。"); return
         value=filedialog.askopenfilename(parent=self,title="選擇已核准計畫",initialdir=self.product/"plans",filetypes=[("已核准計畫","plan.json"),("JSON","*.json")])
@@ -936,7 +1032,7 @@ class VideoFactoryApp(tk.Tk):
         try: relative=validated_plan_relative(product,Path(value))
         except Exception as exc: messagebox.showerror("無法重新輸出",str(exc)); return
         if not messagebox.askokcancel("重新輸出","將使用既有已核准計畫重新渲染；不會呼叫 AI，也不會重新核准逐字稿。factory 仍會確認目前片段批准狀態。",parent=self):return
-        self._run("重新渲染已核准計畫…",lambda:factory.render(product,relative,progress=self._progress_callback),self._render_done,self._render_failed)
+        self.render_started_at=time.time();self._run("重新渲染已核准計畫…",lambda:factory.render(product,relative,progress=self._progress_callback),self._render_done,self._render_failed)
     def _open_path(self,path: Path) -> None:
         path.mkdir(parents=True,exist_ok=True) if not path.suffix and not path.exists() else None
         if sys.platform=="darwin": subprocess.Popen(["open",str(path)],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)

@@ -16,14 +16,14 @@ import factory  # noqa: E402
 
 
 class TranscriptRevisionTests(unittest.TestCase):
-    def test_unpunctuated_words_split_on_pause_and_eight_second_limit(self) -> None:
+    def test_unpunctuated_words_split_only_on_real_pause(self) -> None:
         words = []
         for index in range(24):
             start = index * .55 + (1.0 if index >= 6 else 0)
             words.append({"word": f"w{index}", "start": start, "end": start + .45})
         result = factory._whisper_transcript_segments([{"words": words}])
-        self.assertGreaterEqual(len(result), 3)
-        self.assertTrue(all(item["end"] - item["start"] <= 8.0 for item in result))
+        self.assertEqual(len(result), 2)
+        self.assertTrue(all(item["end"] - item["start"] <= 15.0 for item in result))
         self.assertEqual("".join(item["text"] for item in result), "".join(item["word"] for item in words))
         self.assertEqual(result[0]["end"], words[5]["end"])
 
@@ -46,14 +46,14 @@ class TranscriptRevisionTests(unittest.TestCase):
         self.assertFalse(result[0]["approved"])
         self.assertIn("未推測", result[0]["review_reason"])
 
-    def test_six_hundred_seconds_of_unpunctuated_word_timestamps_stays_usable(self) -> None:
+    def test_six_hundred_seconds_without_any_boundary_requires_review(self) -> None:
         words = [
             {"word": f"token{index}", "start": index * .6, "end": index * .6 + .5}
             for index in range(1000)
         ]
         result = factory._whisper_transcript_segments([{"words": words}])
-        self.assertGreater(len(result), 70)
-        self.assertTrue(all(item["end"] - item["start"] <= 8.0 for item in result))
+        self.assertEqual(len(result), 1)
+        self.assertTrue(result[0]["needs_review"])
         self.assertEqual("".join(item["text"] for item in result), "".join(item["word"] for item in words))
 
 
@@ -168,7 +168,7 @@ class FactoryRevisionFFmpegTests(unittest.TestCase):
 
         with mock.patch.object(factory, "_require_program", side_effect=lambda name: f"/fake/{name}"), \
              mock.patch.object(factory.subprocess, "run", side_effect=completed):
-            factory.transcribe(self.root, source_ids=["source"], force=True)
+            factory.transcribe(self.root, source_ids=["source"], force=True, model="medium")
         backups = list((self.root / "transcripts/backups").glob("source-*.json"))
         self.assertEqual(len(backups), 1)
         self.assertEqual(backups[0].read_text(encoding="utf-8"), original)
@@ -181,7 +181,7 @@ class FactoryRevisionFFmpegTests(unittest.TestCase):
         failure = subprocess.CompletedProcess([], 1, "", "simulated whisper failure")
         with mock.patch.object(factory, "_require_program", side_effect=lambda name: f"/fake/{name}"), \
              mock.patch.object(factory.subprocess, "run", return_value=failure):
-            report = factory.transcribe(self.root, source_ids=["source"], force=True)
+            report = factory.transcribe(self.root, source_ids=["source"], force=True, model="medium")
         self.assertEqual(report["failed"][0]["source_id"], "source")
         self.assertEqual((self.root / "transcripts/source.json").read_text(encoding="utf-8"), original)
         self.assertFalse((self.root / "transcripts/backups").exists())

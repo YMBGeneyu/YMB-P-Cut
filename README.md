@@ -91,6 +91,34 @@
 - 版本去重以同一來源的時間重疊率計算；達到 70% 視為重複。產量仍取決於可用素材，不能保證湊滿。
 - `sources.json` 保存原始檔名、原始路徑、匯入檔名、檔案大小、SHA-256 與匯入時間，素材表顯示原始檔名。可為素材加上人工標籤。
 - 素材頁可刪除逐字稿、移除素材或重新轉錄；操作前列出會失效的草稿／計畫，檔案移到專案 `.trash`。
+- 素材頁可選 `small`、`medium` 或 `large-v3-turbo-mlx`。首次需要下載模型時，程式會先說明容量與資料邊界並等候確認；下載模型不會上傳公司影片。
+- 「管理詞彙表」保存每個專案自己的錯字修正，例如 `一生菌 → 益生菌`。套用全部前會為每份有修改的逐字稿建立備份；之後的新轉錄也會自動套用。
+- 新切段以句末標點或至少 0.4 秒的停頓為界，正常片段為 3–15 秒。沒有可信切點的過長內容會標成「需處理」，AI 規劃會排除該段，但同一素材的其他正常段仍可使用。
+- AI 腳本先建立「痛點 Hook、問題、解說、產品、CTA 承接」五格大綱，再為每格選本機產生的 clip ID。AI 不能自行輸入時間碼。
+- Hook 限 2–5 秒。開頭大字卡限 16 字、只可改寫 Hook 原音，顯示於成片前 3 秒；可在需求頁調整字級，也可在腳本頁修改文字。
+
+## 轉錄模型基準
+
+使用 `benchmark_transcription.py` 對同一段 10 分鐘音訊測量。報告只在提供人工校正稿時才計算錯字數／CER；模型彼此一致不等於人工正確。完整方法、樣本與限制見 `TRANSCRIPTION-BENCHMARK.md`。
+
+本機 `260511.mp4` 30:00–40:00 暖機後實測：
+
+| 模型 | 引擎 | 10 分鐘耗時 | 輸出有效字數 | 約 200 字目視樣本的可確認專名錯誤 |
+|---|---|---:|---:|---:|
+| small | openai-whisper CPU | 289.805 秒 | 3,045 | 5 |
+| medium | openai-whisper CPU | 704.562 秒 | 1,343 | 3，但漏掉前段內容 |
+| large-v3-turbo | mlx-whisper Metal | 91.640 秒 | 3,040 | 2 |
+
+預設選 `large-v3-turbo-mlx`：這台 MacBook Air 上速度最快，並且保留完整十分鐘；本次 medium 輸出從中段開始且有重複詞。上述錯字數只計算公司已知專名（例如益生菌、蔓越莓、西印度櫻桃、相輔相成），因為目前沒有人工聽打校正稿，所以完整錯字數與 CER 標為未確認。
+
+```bash
+.venv/bin/python benchmark_transcription.py sample.wav \
+  --output setup_check/phase2-transcription-benchmark \
+  --reference human-reference.txt \
+  --whisper-cli .venv/bin/whisper --mlx-cli .venv/bin/mlx_whisper
+```
+
+`compare_planning_models.py` 只產腳本、不渲染。沒有明確加上 `--allow-api` 時會拒絕真實 API 呼叫；測試只使用 mock。
 - 轉錄支援產品詞彙提示，結果以 OpenCC 轉成繁體中文，仍須人工校正。切段只使用 Whisper 的詞級時間碼、停頓與完整詞邊界。
 - 已加入 `small`、`medium` 與 MLX `large-v3-turbo` 的同片評測工具。錯字數只在提供人工校正稿後計算 CER；沒有基準稿時只記錄逐字稿與耗時。
 

@@ -52,17 +52,50 @@ def transcript_quality(rows: Any, minimum_characters: int = 20) -> dict[str, Any
     repeated_text, repeated_count = counts.most_common(1)[0] if counts else ("", 0)
     repeated_ratio = repeated_count / len(normalized) if normalized else 0.0
     repeated_character_ratio = (repeated_count * len(repeated_text) / characters) if characters else 0.0
+    starts = [float(row.get("start", 0)) for row in rows if isinstance(row, dict) and isinstance(row.get("start"), (int, float))] if isinstance(rows, list) else []
+    ends = [float(row.get("end", 0)) for row in rows if isinstance(row, dict) and isinstance(row.get("end"), (int, float))] if isinstance(rows, list) else []
+    duration_minutes = max(0.0, (max(ends) - min(starts)) / 60) if starts and ends else 0.0
+    characters_per_minute = characters / duration_minutes if duration_minutes else None
+    phrase_counts: Counter[str] = Counter()
+    for text in normalized:
+        seen_phrases: set[str] = set()
+        for size in range(4, min(9, len(text) + 1)):
+            seen_phrases.update(text[index:index + size] for index in range(len(text) - size + 1))
+        phrase_counts.update(seen_phrases)
+    frequent_phrase, frequent_count = max(
+        phrase_counts.items(), key=lambda item: (item[1], len(item[0])), default=("", 0)
+    )
+    frequent_phrase_ratio = frequent_count / len(normalized) if normalized else 0.0
     reasons: list[str] = []
     if len(normalized) >= 3 and repeated_count >= 2 and max(repeated_ratio, repeated_character_ratio) > 0.30:
         sample = next((text for text in texts if re.sub(r"[^0-9A-Za-z\u3400-\u9fff]+", "", text).casefold() == repeated_text), repeated_text)
         reasons.append(f"同一句「{sample[:30]}」重複 {repeated_count} 次，佔有效文字 {repeated_character_ratio:.0%}")
     if characters < minimum_characters:
         reasons.append(f"有效字數只有 {characters} 字，少於 {minimum_characters} 字")
+    if len(normalized) >= 3 and frequent_count >= 2 and frequent_phrase_ratio > 0.30:
+        reasons.append(f"高頻片語「{frequent_phrase}」出現在 {frequent_count}/{len(normalized)} 段（{frequent_phrase_ratio:.0%}）")
+    if duration_minutes >= 1 and characters_per_minute is not None and characters_per_minute < 20:
+        reasons.append(f"每分鐘有效字數只有 {characters_per_minute:.1f} 字，低於 20 字")
     return {
         "suspicious": bool(reasons), "reasons": reasons, "segment_count": len(normalized),
         "valid_characters": characters, "repeated_ratio": round(repeated_ratio, 4),
         "repeated_character_ratio": round(repeated_character_ratio, 4),
+        "frequent_phrase": frequent_phrase, "frequent_phrase_ratio": round(frequent_phrase_ratio, 4),
+        "duration_minutes": round(duration_minutes, 3),
+        "characters_per_minute": round(characters_per_minute, 3) if characters_per_minute is not None else None,
     }
+
+
+def source_state_usable(state: str) -> bool:
+    value = str(state)
+    return value == "已完成" or bool(re.fullmatch(r"\d+ 段需處理", value))
+
+
+def render_result_summary(records: Any) -> dict[str, Any]:
+    values = records if isinstance(records, list) else []
+    success = sum(isinstance(item, dict) and item.get("status") == "rendered" for item in values)
+    failed = sum(isinstance(item, dict) and item.get("status") != "rendered" for item in values)
+    return {"success": success, "failed": failed, "text": f"成功 {success} 支、失敗 {failed} 支"}
 
 
 def source_quality(project: Path, source: dict[str, Any]) -> dict[str, Any]:

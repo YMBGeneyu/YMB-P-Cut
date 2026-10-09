@@ -198,7 +198,7 @@ def init_product(root: Path) -> None:
 
 
 def _require_program(name: str) -> str:
-    if name == "whisper":
+    if name in {"whisper", "mlx_whisper"}:
         local = Path(__file__).resolve().parent / ".venv" / "bin" / name
         if local.is_file():
             return str(local)
@@ -335,7 +335,11 @@ def transcription_model_download_required(model: str) -> bool:
         return not (app / "models" / f"{selected}.pt").is_file()
     if selected == "large-v3-turbo-mlx":
         cache = Path.home() / ".cache" / "huggingface" / "hub" / "models--mlx-community--whisper-large-v3-turbo"
-        return not cache.is_dir() or not any(cache.glob("snapshots/*"))
+        turbo_missing = not cache.is_dir() or not any(cache.glob("snapshots/*"))
+        # The safety fallback can invoke small automatically, so its possible
+        # download must be covered by the same pre-transcription confirmation.
+        small_missing = not (app / "models" / "small.pt").is_file()
+        return turbo_missing or small_missing
     return True
 
 
@@ -348,6 +352,47 @@ def _to_traditional_chinese(value: str) -> str:
     if _OPENCC_CONVERTER is None:
         _OPENCC_CONVERTER = OpenCC("s2twp")
     return str(_OPENCC_CONVERTER.convert(value))
+
+
+def _hallucination_reason(text: str) -> str | None:
+    compact = re.sub(r"\s+", "", str(text))
+    if not compact:
+        return "空白輸出"
+    if re.search(r"[぀-ヿ]", compact):
+        return "非中文輸出"
+    chinese = len(re.findall(r"[㐀-鿿]", compact))
+    letters = len(re.findall(r"[A-Za-z぀-ヿ]", compact))
+    if letters >= 4 and chinese == 0:
+        return "非中文輸出"
+    if re.search(r"(.)\1{3,}", compact):
+        return "單字元重複"
+    if re.search(r"(.{2,8})\1{2,}", compact):
+        return "短語重複"
+    return None
+
+
+def _transcription_metrics(rows: list[dict[str, Any]], duration_seconds: float) -> dict[str, Any]:
+    characters = sum(len(re.sub(r"[^0-9A-Za-z㐀-鿿]+", "", str(row.get("text", "")))) for row in rows)
+    minutes = max(float(duration_seconds) / 60.0, 1 / 60)
+    return {"effective_characters": characters, "characters_per_minute": round(characters / minutes, 2)}
+
+
+def _mean_volume_db(ffmpeg: str, media: Path) -> float | None:
+    result = subprocess.run([ffmpeg, "-hide_banner", "-nostats", "-i", str(media), "-af", "volumedetect",
+                             "-f", "null", "-"], capture_output=True, text=True)
+    match = re.search(r"mean_volume:\s*(-?(?:\d+(?:\.\d+)?|inf))\s*dB", (result.stderr or ""), re.I)
+    if not match or match.group(1).lower() == "-inf":
+        return None
+    return float(match.group(1))
+
+
+def _normalize_quiet_audio(ffmpeg: str, media: Path, destination: Path) -> Path:
+    result = subprocess.run([ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-i", str(media), "-vn", "-ac", "1",
+                             "-ar", "16000", "-af", "loudnorm=I=-16:TP=-1.5:LRA=11", str(destination)],
+                            capture_output=True, text=True)
+    if result.returncode != 0:
+        raise FactoryError(f"響度正規化失敗：{(result.stderr or result.stdout)[-800:]}")
+    return destination
 
 
 def transcribe(root: Path, source_ids: list[str] | None = None, force: bool = False,
@@ -373,15 +418,17 @@ def transcribe(root: Path, source_ids: list[str] | None = None, force: bool = Fa
     if selected_model not in {"base", "small", "medium", "large-v3-turbo-mlx"}:
         raise FactoryError("轉錄模型必須是 base、small、medium 或 large-v3-turbo-mlx")
     whisper = _require_program("mlx_whisper" if selected_model == "large-v3-turbo-mlx" else "whisper")
-    whisper_model = Path(__file__).resolve().parent / "models" / f"{selected_model}.pt"
-    model_argument = str(whisper_model) if whisper_model.is_file() else selected_model
+    # Whisper resolves an already downloaded checkpoint through --model_dir.
+    # Keep --model stable so installing a model does not change command semantics.
+    model_argument = selected_model
     terms = product_terms if product_terms is not None else config.get("product_terms", [])
     if not isinstance(terms, list) or any(not isinstance(term, str) for term in terms):
         raise FactoryError("產品詞彙必須是字串陣列")
     initial_prompt = "、".join(term.strip() for term in terms if term.strip())
     child_environment = dict(os.environ)
     child_environment["PATH"] = str(Path(ffmpeg).resolve().parent) + os.pathsep + child_environment.get("PATH", "")
-    report: dict[str, Any] = {"completed": [], "skipped": [], "failed": [], "needs_review": [], "glossary_replacements": 0}
+    report: dict[str, Any] = {"completed": [], "skipped": [], "failed": [], "needs_review": [],
+                              "glossary_replacements": 0, "retranscribed_segments": [], "metrics": []}
     total_sources = len(sources)
     for source_number, source in enumerate(sources, 1):
         if progress:
@@ -395,9 +442,15 @@ def transcribe(root: Path, source_ids: list[str] | None = None, force: bool = Fa
         try:
             media = _inside(root, source["file"], "來源影片", must_exist=True)
             with tempfile.TemporaryDirectory(prefix="video-factory-whisper-") as temporary:
+                input_media = media
+                mean_volume = None
                 if selected_model == "large-v3-turbo-mlx":
-                    command = [whisper, str(media), "--language", "zh", "--model", "mlx-community/whisper-large-v3-turbo",
+                    mean_volume = _mean_volume_db(ffmpeg, media)
+                    if mean_volume is None or mean_volume < -28.0:
+                        input_media = _normalize_quiet_audio(ffmpeg, media, Path(temporary) / f"{media.stem}-normalized.wav")
+                    command = [whisper, str(input_media), "--language", "zh", "--model", "mlx-community/whisper-large-v3-turbo",
                                "--output-name", media.stem, "--output-format", "json", "--word-timestamps", "True",
+                               "--condition-on-previous-text", "False", "--hallucination-silence-threshold", "1.0",
                                "--output-dir", temporary]
                     if initial_prompt:command.extend(["--initial-prompt", initial_prompt])
                 else:
@@ -418,6 +471,36 @@ def transcribe(root: Path, source_ids: list[str] | None = None, force: bool = Fa
                 segments = raw.get("segments") if isinstance(raw, dict) else None
                 if not isinstance(segments, list):
                     raise FactoryError("whisper 沒有產生 segments")
+                retranscribed: list[dict[str, Any]] = []
+                if selected_model == "large-v3-turbo-mlx":
+                    for index, segment in enumerate(segments):
+                        reason = _hallucination_reason(str(segment.get("text", ""))) if isinstance(segment, dict) else "片段格式錯誤"
+                        if reason:
+                            try:start, end = float(segment["start"]), float(segment["end"])
+                            except (KeyError, TypeError, ValueError):continue
+                            retranscribed.append({"index": index, "start": start, "end": end, "reason": reason})
+                    if retranscribed:
+                        fallback = _require_program("whisper")
+                        clip_timestamps = ",".join(str(value) for item in retranscribed for value in (item["start"], item["end"]))
+                        fallback_command = [fallback, str(input_media), "--language", "Chinese", "--model",
+                                            "small", "--model_dir",
+                                            str(Path(__file__).resolve().parent / "models"), "--device", "cpu", "--fp16", "False",
+                                            "--output_format", "json", "--word_timestamps", "True", "--condition_on_previous_text", "False",
+                                            "--hallucination_silence_threshold", "1.0", "--clip_timestamps", clip_timestamps,
+                                            "--output_dir", temporary]
+                        if initial_prompt:fallback_command.extend(["--initial_prompt", initial_prompt])
+                        fallback_result = subprocess.run(fallback_command, capture_output=True, text=True, env=child_environment)
+                        if fallback_result.returncode != 0:
+                            raise FactoryError(f"small 重轉幻聽片段失敗：{(fallback_result.stderr or fallback_result.stdout)[-1200:]}")
+                        fallback_path = Path(temporary) / f"{input_media.stem}.json"
+                        fallback_raw = _read_json(fallback_path)
+                        fallback_segments = fallback_raw.get("segments") if isinstance(fallback_raw, dict) else None
+                        if not isinstance(fallback_segments, list):raise FactoryError("small 沒有產生幻聽片段重轉結果")
+                        bad_indexes = {item["index"] for item in retranscribed}
+                        segments = [segment for index, segment in enumerate(segments) if index not in bad_indexes]
+                        segments.extend(fallback_segments);segments.sort(key=lambda item: float(item.get("start", 0)))
+                        report["retranscribed_segments"].append({"source_id": source["id"], "count": len(retranscribed),
+                                                                  "segments": retranscribed})
                 transcript = _whisper_transcript_segments(segments)
                 if not transcript:
                     raise FactoryError("whisper 未產生可用逐字稿")
@@ -432,6 +515,10 @@ def transcribe(root: Path, source_ids: list[str] | None = None, force: bool = Fa
                     shutil.copy2(destination, backup)
                 _write_json(destination, transcript)
                 report["completed"].append(source["id"])
+                duration = max((float(item.get("end", 0)) for item in segments if isinstance(item, dict)), default=0.0)
+                report["metrics"].append({"source_id": source["id"], "mean_volume_db": mean_volume,
+                                          "retranscribed_count": len(retranscribed),
+                                          **_transcription_metrics(transcript, duration)})
                 review_count = sum(item.get("needs_review") is True for item in transcript if isinstance(item, dict))
                 if review_count:
                     report["needs_review"].append({"source_id": source["id"], "count": review_count})

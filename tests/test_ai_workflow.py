@@ -217,14 +217,13 @@ class AIWorkflowTests(unittest.TestCase):
             with self.assertRaisesRegex(ai_workflow.AIError, "格式錯誤"):
                 ai_workflow.plan_with_ai(self.product, self.brief, "secret", "gpt-test", True)
 
-    def test_too_short_version_is_not_saved(self):
+    def test_too_short_version_is_saved_with_warning(self):
         FakeClient.mode = "short_video"
         with mock.patch.object(ai_workflow, "client_factory", FakeClient):
             draft_path = ai_workflow.plan_with_ai(self.product, self.brief, "secret", "gpt-test", True)
         draft = ai_workflow.load_draft(draft_path)
-        self.assertEqual(draft["versions"], [])
-        self.assertEqual(draft["rejected_versions"][0]["reason"],"duration_too_short")
-        self.assertIn("只有 0 支", draft["shortfall_reason"])
+        self.assertEqual(len(draft["versions"]), 1)
+        self.assertIn("低於目標", draft["versions"][0]["warnings"][0])
 
     def test_one_bad_outline_is_rejected_without_stopping_other_version(self):
         class OneBadOutlineClient(FakeClient):

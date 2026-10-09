@@ -43,6 +43,66 @@ def split_product_terms(value: Any) -> list[str]:
     return result
 
 
+def parse_time_ranges(value: Any) -> list[dict[str, Any]]:
+    """Parse optional ``source mm:ss–mm:ss`` ranges for persistent briefs."""
+    if isinstance(value, list):
+        result: list[dict[str, Any]] = []
+        for item in value:
+            if not isinstance(item, dict):
+                raise ValueError("時段必須是物件陣列")
+            source_id = item.get("source_id")
+            start, end = item.get("start"), item.get("end")
+            if source_id is not None and (not isinstance(source_id, str) or not source_id.strip()):
+                raise ValueError("時段 source_id 格式錯誤")
+            if not isinstance(start, (int, float)) or not isinstance(end, (int, float)) or start < 0 or end <= start:
+                raise ValueError("時段開始與結束時間無效")
+            result.append({"source_id": source_id.strip() if isinstance(source_id, str) else None,
+                           "start": round(float(start), 3), "end": round(float(end), 3)})
+        return result
+    raw = str(value or "").strip()
+    if not raw:
+        return []
+    result = []
+    pattern = re.compile(r"^(?:(?P<source>[A-Za-z0-9_-]+)\s*[: ]\s*)?(?P<sm>\d+):(?P<ss>[0-5]\d)\s*[–—-]\s*(?P<em>\d+):(?P<es>[0-5]\d)$")
+    for entry in re.split(r"[\n,，;；]+", raw):
+        cleaned = entry.strip()
+        if not cleaned:
+            continue
+        match = pattern.fullmatch(cleaned)
+        if not match:
+            raise ValueError(f"時段格式錯誤「{cleaned}」；請用 42:40–49:11 或 422 42:40–49:11")
+        start = int(match["sm"]) * 60 + int(match["ss"])
+        end = int(match["em"]) * 60 + int(match["es"])
+        if end <= start:
+            raise ValueError(f"時段結束必須晚於開始：{cleaned}")
+        result.append({"source_id": match["source"] or None, "start": float(start), "end": float(end)})
+    return result
+
+
+def format_time_ranges(ranges: Any) -> str:
+    values = parse_time_ranges(ranges)
+    def stamp(seconds: float) -> str:
+        whole = int(round(seconds)); return f"{whole // 60:02d}:{whole % 60:02d}"
+    return "\n".join(f"{(item['source_id'] + ' ') if item['source_id'] else ''}{stamp(item['start'])}–{stamp(item['end'])}" for item in values)
+
+
+def approved_time_ranges(project: Path) -> list[dict[str, Any]]:
+    """Return de-duplicated source ranges from approved plans in this project."""
+    found: dict[tuple[str, float, float], dict[str, Any]] = {}
+    for path in Path(project).resolve().glob("plans/*/plan.json"):
+        plan = read_json(path, {})
+        for version in plan.get("versions", []) if isinstance(plan, dict) else []:
+            for clip in version.get("sequence", []) if isinstance(version, dict) else []:
+                if not isinstance(clip, dict):
+                    continue
+                try:
+                    source_id, start, end = str(clip["source_id"]), float(clip["start"]), float(clip["end"])
+                except (KeyError, TypeError, ValueError):
+                    continue
+                found[(source_id, start, end)] = {"source_id": source_id, "start": start, "end": end}
+    return [found[key] for key in sorted(found)]
+
+
 def transcript_quality(rows: Any, minimum_characters: int = 20) -> dict[str, Any]:
     texts = [str(row.get("text", "")).strip() for row in rows if isinstance(row, dict)] if isinstance(rows, list) else []
     normalized = [re.sub(r"[^0-9A-Za-z\u3400-\u9fff]+", "", text).casefold() for text in texts]

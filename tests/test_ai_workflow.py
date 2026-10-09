@@ -205,11 +205,13 @@ class AIWorkflowTests(unittest.TestCase):
             with self.assertRaisesRegex(ai_workflow.AIError, "final candidate allowlist"):
                 ai_workflow.plan_with_ai(self.product, self.brief, "secret", "gpt-test", True)
 
-    def test_duplicate_clip_in_one_version_is_rejected(self):
+    def test_duplicate_clip_in_one_version_is_removed_before_validation(self):
         FakeClient.mode = "duplicate_clip"
         with mock.patch.object(ai_workflow, "client_factory", FakeClient):
-            with self.assertRaisesRegex(ai_workflow.AIError, "重複使用 clip"):
-                ai_workflow.plan_with_ai(self.product, self.brief, "secret", "gpt-test", True)
+            path=ai_workflow.plan_with_ai(self.product, self.brief, "secret", "gpt-test", True)
+        version=ai_workflow.load_draft(path)["rejected_versions"][0]["version"]
+        self.assertEqual(len([version["hook_clip_id"],*version["body_clip_ids"]]),1)
+        self.assertIn("重複引用",version["warnings"][0])
 
     def test_malformed_provider_output_becomes_aierror(self):
         FakeClient.mode = "malformed_versions"
@@ -217,13 +219,13 @@ class AIWorkflowTests(unittest.TestCase):
             with self.assertRaisesRegex(ai_workflow.AIError, "格式錯誤"):
                 ai_workflow.plan_with_ai(self.product, self.brief, "secret", "gpt-test", True)
 
-    def test_too_short_version_is_saved_with_warning(self):
+    def test_too_short_version_is_rejected_below_seventy_percent(self):
         FakeClient.mode = "short_video"
         with mock.patch.object(ai_workflow, "client_factory", FakeClient):
             draft_path = ai_workflow.plan_with_ai(self.product, self.brief, "secret", "gpt-test", True)
         draft = ai_workflow.load_draft(draft_path)
-        self.assertEqual(len(draft["versions"]), 1)
-        self.assertIn("低於目標", draft["versions"][0]["warnings"][0])
+        self.assertEqual(draft["versions"], [])
+        self.assertEqual(draft["rejected_versions"][0]["reason"], "duration_too_short")
 
     def test_one_bad_outline_is_rejected_without_stopping_other_version(self):
         class OneBadOutlineClient(FakeClient):

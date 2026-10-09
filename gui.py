@@ -383,9 +383,9 @@ class VideoFactoryApp(tk.Tk):
         ttk.Button(actions,text="重新輸出已核准計畫…",command=self._rerender_plan).pack(side="left")
         ttk.Button(actions,text="將已用時段加入排除",command=self._exclude_used_ranges).pack(side="left",padx=6)
         ttk.Button(actions,text="開啟成品資料夾",command=lambda:self._open_path(operator.latest_render_directory(self.product))).pack(side="right")
-        cols=("video_id","core_theme","hypothesis","hook","opening_card","source_ranges","warnings","seconds")
+        cols=("video_id","status","core_theme","hypothesis","hook","opening_card","source_ranges","coherence","warnings","seconds")
         self.versions=ttk.Treeview(self.output_tab,columns=cols,show="headings",selectmode="extended")
-        for col,label,width in (("video_id","影片 ID",110),("core_theme","核心主題",130),("hypothesis","測試假設",210),("hook","Hook",250),("opening_card","開頭大字卡",150),("source_ranges","來源時段",180),("warnings","提醒",190),("seconds","秒數",60)):
+        for col,label,width in (("video_id","影片 ID",100),("status","結果",80),("core_theme","核心主題",120),("hypothesis","測試假設",190),("hook","Hook",220),("opening_card","開頭大字卡",140),("source_ranges","來源時段",180),("coherence","連貫度",75),("warnings","提醒",170),("seconds","秒數",55)):
             self.versions.heading(col,text=label); self.versions.column(col,width=width,anchor="w")
         self.versions.pack(fill="both",expand=True)
         ttk.Button(self.output_tab,text="修改選取版本的大字卡…",command=self._edit_opening_card).pack(anchor="w",pady=4)
@@ -905,6 +905,18 @@ class VideoFactoryApp(tk.Tk):
         if not key: messagebox.showerror("API 未設定","請輸入 OpenAI API 金鑰。"); return
         if not self.allow_cloud.get(): messagebox.showerror("尚未同意","請勾選本次送出範圍；未同意時不會呼叫 API。"); return
         if not ids: messagebox.showerror("未選素材","請在素材頁選取本次允許的來源。"); return
+        backend=self._backend()
+        try:
+            checker=getattr(backend,"topic_consistency",None)
+            consistency=checker(self.product,{**brief,"allowed_source_ids":ids}) if checker else {"suspicious":False}
+        except Exception as exc:
+            messagebox.showerror("無法檢查主題",str(exc),parent=self);return
+        if consistency.get("suspicious"):
+            matched="、".join(consistency.get("matched_terms",[])) or "無"
+            message=("選定時段的內容和主題可能不符。\n\n"
+                     f"找到的主題／產品詞：{matched}\n"
+                     "繼續可能只產出少量或 0 支版本。仍要進行 AI 規劃嗎？")
+            if not messagebox.askokcancel("主題一致性提醒",message,parent=self):return
         estimate=workflow_status.estimate_ai(self.product,brief,ids)
         scope=cloud_scope_text(ids,self.include_images.get())
         preflight=(f"{scope}\n\n預估送出片段：{estimate['segment_count']} 個\n"
@@ -917,15 +929,16 @@ class VideoFactoryApp(tk.Tk):
             if cred:
                 try: cred.save_key(key)
                 except Exception as exc: messagebox.showwarning("鑰匙圈",f"無法儲存到鑰匙圈：{exc}")
-        backend=self._backend(); product=self.product; model=self.model_var.get().strip(); include_images=bool(self.include_images.get()); max_requests=int(self.max_requests.get())
+        product=self.product; model=self.model_var.get().strip(); include_images=bool(self.include_images.get()); max_requests=int(self.max_requests.get())
         self.allow_cloud.set(False)
         def progress(message: Any):self._progress_callback(message)
         def work(): return call_ai_backend(backend,product=product,brief=brief,api_key=key,model=model,allow_cloud=True,source_ids=ids,include_images=include_images,max_requests=max_requests,progress=progress,cancel_event=self.cancel_event)
         def done(path):
             self.draft_path=Path(path);self.draft=backend.load_draft(self.draft_path);self._show_draft()
-            produced=len(draft_versions(self.draft));reasons=workflow_status.rejection_lines(self.draft)
-            requested=int(brief.get("count",0));summary=f"AI 規劃完成：要求 {requested} 支，通過 {produced} 支，淘汰 {len(reasons)} 支。"
-            self.status.set(f"AI 規劃完成：{produced} 支，{datetime.now().strftime('%H:%M')}")
+            counts=workflow_status.planning_counts(self.draft);reasons=workflow_status.rejection_lines(self.draft)
+            requested=int(brief.get("count",0));summary=(f"AI 規劃完成：要求 {requested} 支，無警告通過 {counts['passed']} 支，"
+                                                        f"有警告 {counts['warned']} 支，淘汰 {counts['rejected']} 支。")
+            self.status.set(f"AI 規劃完成：通過 {counts['passed']}、警告 {counts['warned']}，{datetime.now().strftime('%H:%M')}")
             self._notify("YMB P-Cut AI 規劃完成",summary);self._result_dialog("AI 規劃完成",summary,reasons=reasons)
         def failed(error: Exception):
             workflow_status.append_history(product,{"operation":"ai_plan","condition_summary":{"product":brief.get("product_name"),"ta":brief.get("ta"),"theme":brief.get("theme")},"requested_count":brief.get("count",0),"output_count":0,"request_count":0,"token_count":0,"status":"failed","error":str(error)})
@@ -942,7 +955,8 @@ class VideoFactoryApp(tk.Tk):
             wanted=[hook_id,*item.get("body_clip_ids",[])]
             ranges="、".join(f"{clip_lookup[x].get('source_id')} {self._timecode(clip_lookup[x].get('start',0))}–{self._timecode(clip_lookup[x].get('end',0))}" for x in wanted if x in clip_lookup)
             warnings="；".join(str(value) for value in item.get("warnings",[]) if value)
-            self.versions.insert("","end",iid=version_id,values=(version_id,item.get("core_theme",item.get("core_theme_id","")),item.get("hypothesis",""),hook,item.get("opening_card",""),ranges,warnings,seconds))
+            status="有警告" if warnings else "通過"
+            self.versions.insert("","end",iid=version_id,values=(version_id,status,item.get("core_theme",item.get("core_theme_id","")),item.get("hypothesis",""),hook,item.get("opening_card",""),ranges,item.get("coherence_score",""),warnings,seconds))
         self._update_workflow_state()
         self.tabs.select(self.output_tab)
 
@@ -982,7 +996,7 @@ class VideoFactoryApp(tk.Tk):
             wanted=[item.get("hook_clip_id"),*item.get("body_clip_ids",[])]
             lookup={str(c.get("id")):c for c in self.draft.get("clips",[]) if isinstance(c,dict)}
             sequence=[lookup[str(clip_id)] for clip_id in wanted if str(clip_id) in lookup]
-        lines=[f"Hook：{item.get('hook',item.get('hook_clip_id',''))}",f"開頭大字卡：{item.get('opening_card','')}",f"大字卡狀態：{item.get('opening_card_note') or '原始內容'}",f"提醒：{'；'.join(item.get('warnings',[])) or '無'}",f"測試假設：{item.get('hypothesis','')}",f"選片理由：{item.get('reason','')}",""]
+        lines=[f"Hook：{item.get('hook',item.get('hook_clip_id',''))}",f"開頭大字卡：{item.get('opening_card','')}",f"大字卡狀態：{item.get('opening_card_note') or '原始內容'}",f"語意連貫度：{item.get('coherence_score','')} / 5",f"連貫度理由：{item.get('coherence_reason','')}",f"提醒：{'；'.join(item.get('warnings',[])) or '無'}",f"測試假設：{item.get('hypothesis','')}",f"選片理由：{item.get('reason','')}",""]
         assignments=item.get("cell_assignments",[])
         if isinstance(assignments,list):
             for cell in assignments:

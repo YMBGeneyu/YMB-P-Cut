@@ -103,6 +103,14 @@ def approved_time_ranges(project: Path) -> list[dict[str, Any]]:
     return [found[key] for key in sorted(found)]
 
 
+def planning_counts(draft: dict[str, Any]) -> dict[str, int]:
+    versions = draft.get("versions", []) if isinstance(draft, dict) else []
+    clean = sum(1 for item in versions if isinstance(item, dict) and not item.get("warnings"))
+    warned = sum(1 for item in versions if isinstance(item, dict) and bool(item.get("warnings")))
+    rejected = len([item for item in draft.get("rejected_versions", []) if isinstance(item, dict)]) if isinstance(draft, dict) else 0
+    return {"passed": clean, "warned": warned, "rejected": rejected, "usable": clean + warned}
+
+
 def transcript_quality(rows: Any, minimum_characters: int = 20) -> dict[str, Any]:
     texts = [str(row.get("text", "")).strip() for row in rows if isinstance(row, dict)] if isinstance(rows, list) else []
     normalized = [re.sub(r"[^0-9A-Za-z\u3400-\u9fff]+", "", text).casefold() for text in texts]

@@ -214,9 +214,9 @@ def _require_program(name: str) -> str:
 
 
 def _whisper_transcript_segments(raw_segments: list[Any]) -> list[dict[str, Any]]:
-    """Create 3–15 second units ending only at punctuation or a real pause."""
+    """Create word-safe units using punctuation, Whisper boundaries, then pauses."""
     flattened_words: list[dict[str, Any]] = []
-    for raw_segment in raw_segments:
+    for segment_index, raw_segment in enumerate(raw_segments):
         if not isinstance(raw_segment, dict):
             continue
         words = raw_segment.get("words")
@@ -233,6 +233,7 @@ def _whisper_transcript_segments(raw_segments: list[Any]) -> list[dict[str, Any]
                     "needs_review": end - start > 15.0,
                 })
             continue
+        valid_words: list[dict[str, Any]] = []
         for word in words:
             if not isinstance(word, dict):
                 continue
@@ -243,7 +244,13 @@ def _whisper_transcript_segments(raw_segments: list[Any]) -> list[dict[str, Any]
             except (KeyError, TypeError, ValueError):
                 continue
             if math.isfinite(start) and math.isfinite(end) and start >= 0 and end > start and text.strip():
-                flattened_words.append({"start": start, "end": end, "word": text, "indivisible": False})
+                valid_words.append({
+                    "start": start, "end": end, "word": text, "indivisible": False,
+                    "whisper_segment": segment_index,
+                })
+        if valid_words:
+            valid_words[-1]["whisper_segment_end"] = True
+            flattened_words.extend(valid_words)
 
     chunks: list[dict[str, Any]] = []
     pending: list[dict[str, Any]] = []
@@ -283,15 +290,23 @@ def _whisper_transcript_segments(raw_segments: list[Any]) -> list[dict[str, Any]
         duration = float(pending[-1]["end"]) - float(pending[0]["start"])
         text = "".join(str(item["word"]) for item in pending).strip()
         clause_end = text.endswith(CLAUSE_ENDINGS)
+        whisper_segment_end = bool(word.get("whisper_segment_end"))
         next_word = flattened_words[index + 1] if index + 1 < len(flattened_words) else None
         pause_after = (
             next_word is not None
             and not next_word.get("indivisible")
-            and float(next_word["start"]) - float(word["end"]) >= 0.4
+            and float(next_word["start"]) - float(word["end"]) >= 0.2
         )
         source_end = next_word is None or next_word.get("indivisible")
-        if duration >= 3.0 and (clause_end or pause_after or source_end):
-            reason = "punctuation" if clause_end else "pause" if pause_after else "source_end"
+        if duration >= 3.0 and (clause_end or whisper_segment_end or pause_after or source_end):
+            if clause_end:
+                reason = "punctuation"
+            elif whisper_segment_end:
+                reason = "whisper_segment"
+            elif pause_after:
+                reason = "pause"
+            else:
+                reason = "source_end"
             finish_pending(reason)
     finish_pending("source_end")
 
@@ -302,13 +317,14 @@ def _whisper_transcript_segments(raw_segments: list[Any]) -> list[dict[str, Any]
         if tail["start"] >= previous["end"] and tail["end"] - previous["start"] <= 15.0:
             previous["end"] = tail["end"]
             previous["text"] = (previous["text"] + tail["text"]).strip()
+            previous["boundary_reason"] = tail.get("boundary_reason", "source_end")
         else:
             chunks.append(tail)
     for chunk in chunks:
         duration = float(chunk["end"]) - float(chunk["start"])
         if duration > 15.0 and not chunk.get("needs_review"):
             chunk["needs_review"] = True
-            chunk["review_reason"] = "15 秒內沒有句末或 0.4 秒停頓；保留真實時間並交由人工處理"
+            chunk["review_reason"] = "15 秒內沒有句末、Whisper 分段邊界或 0.2 秒停頓；保留真實時間並交由人工處理"
     return chunks
 
 

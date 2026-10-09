@@ -32,7 +32,7 @@ class CacheRound2Tests(unittest.TestCase):
             {"id":"b","file":"media/b.mp4","transcript_file":"transcripts/b.json"},])
         for source in ("a","b"):
             (self.product/f"media/{source}.mp4").write_bytes(b"unused")
-            self.write(f"transcripts/{source}.json",[{"start":0,"end":4,"text":f"{source} one","approved":False},{"start":4,"end":8,"text":f"{source} two","approved":False}])
+            self.write(f"transcripts/{source}.json",[{"start":0,"end":4,"text":f"{source} one","approved":False,"boundary_reason":"whisper_segment"},{"start":4,"end":8,"text":f"{source} two","approved":False,"boundary_reason":"whisper_segment"}])
         self.write("config.json",{"product_id":"demo","theme":{"name":"x","keywords":["x"]},"target_seconds":8,"count":1,"cta":"More","font_file":None,"font_family":None,"music_file":None,"music_volume":.1})
         self.base={"brand":"Brand","product_id":"demo","product_name":"Product","ta":"Adults","theme":"Use","direction":"Clear","cta":"More","target_seconds":8,"count":1,"approved_claims":["Easy"],"forbidden_claims":[],"include_images":False,"max_requests":20,"music_file":None,"layout":"center_crop"}
         CountingClient.calls=[]

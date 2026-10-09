@@ -112,8 +112,8 @@ class Phase1StatusTests(unittest.TestCase):
             "id": "s", "file": "media/a.mp4", "transcript_file": "transcripts/s.json",
         }])
         workflow_status.write_json(self.project / "transcripts/s.json", [
-            {"start": 0, "end": 4, "text": "這裡包含禁用說法", "approved": False},
-            {"start": 4, "end": 8, "text": "這是第二段正常說明", "approved": False},
+            {"start": 0, "end": 4, "text": "這裡包含禁用說法", "approved": False, "boundary_reason": "whisper_segment"},
+            {"start": 4, "end": 8, "text": "這是第二段正常說明", "approved": False, "boundary_reason": "whisper_segment"},
         ])
 
         class ZeroClient:

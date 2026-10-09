@@ -18,6 +18,13 @@ def valid_values():
 
 
 class GuiHelperTests(unittest.TestCase):
+    def test_glossary_warning_lists_affected_drafts_and_plans(self):
+        with patch.object(gui.operator,"affected_drafts",return_value=["plans/a/ai_draft.json","plans/b/plan.json"]):
+            text=gui.affected_warning_text(Path("/tmp/product"),["s1"])
+        self.assertIn("2 個",text)
+        self.assertIn("ai_draft.json",text)
+        self.assertIn("plan.json",text)
+
     def test_layout_choice_persists_as_enum(self):
         values=valid_values()|{"layout":"中央裁切滿版"}
         self.assertEqual(gui.validate_brief(values)["layout"],"center_crop")

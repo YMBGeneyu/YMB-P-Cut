@@ -44,6 +44,15 @@ workflow_status = _module("video_factory_workflow_status", "workflow_status.py")
 transcript_tools = _module("video_factory_transcript_tools", "transcript_tools.py")
 
 
+def affected_warning_text(product: Path, ids: list[str]) -> str:
+    affected = operator.affected_drafts(product, ids)
+    if not affected:
+        return "沒有找到會受影響的既有草稿或計畫。"
+    shown = "\n".join(f"• {value}" for value in affected[:8])
+    extra = f"\n…另有 {len(affected)-8} 個" if len(affected) > 8 else ""
+    return f"下列 {len(affected)} 個草稿或計畫會失效：\n{shown}{extra}"
+
+
 def clean_lines(value: str) -> list[str]:
     return [line.strip() for line in value.splitlines() if line.strip()]
 
@@ -697,6 +706,10 @@ class VideoFactoryApp(tk.Tk):
             for item in tree.selection():tree.delete(item)
         def values():return {str(tree.set(item,"wrong")).strip():str(tree.set(item,"correct")).strip() for item in tree.get_children()}
         def save(apply=False):
+            if apply:
+                ids=[str(item.get("id")) for item in operator.load_sources(self.product) if item.get("id")]
+                warning=affected_warning_text(self.product,ids)
+                if not messagebox.askyesno("套用詞彙表",warning+"\n\n套用後逐字稿文字會改變，相關草稿與計畫需重新產生。是否繼續？",parent=window):return
             try:
                 transcript_tools.save_glossary(self.product,values())
                 result=transcript_tools.apply_to_project(self.product) if apply else None
@@ -708,11 +721,7 @@ class VideoFactoryApp(tk.Tk):
         ttk.Button(actions,text="只儲存",command=lambda:save(False)).pack(side="right",padx=6)
 
     def _affected_warning(self, ids: list[str]) -> str:
-        affected=operator.affected_drafts(self.product,ids)
-        if not affected:return "沒有找到會受影響的既有草稿或計畫。"
-        shown="\n".join(f"• {value}" for value in affected[:8])
-        extra=f"\n…另有 {len(affected)-8} 個" if len(affected)>8 else ""
-        return f"下列 {len(affected)} 個草稿或計畫會失效：\n{shown}{extra}"
+        return affected_warning_text(self.product,ids)
 
     def _delete_transcript(self) -> None:
         ids=selected_source_ids(self.sources)

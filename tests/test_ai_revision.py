@@ -30,7 +30,7 @@ class AIRevisionTests(unittest.TestCase):
         self.temp=tempfile.TemporaryDirectory(); self.product=Path(self.temp.name)
         for name in ("media","transcripts","plans"):(self.product/name).mkdir()
         self.write("sources.json",[{"id":"s1","file":"media/a.mp4","transcript_file":"transcripts/a.json"}])
-        self.write("transcripts/a.json",[{"start":0,"end":4,"text":"第一段產品介紹","approved":False},{"start":4,"end":8,"text":"第二段使用說明","approved":False}])
+        self.write("transcripts/a.json",[{"start":0,"end":4,"text":"第一段產品介紹","approved":False,"boundary_reason":"whisper_segment"},{"start":4,"end":8,"text":"第二段使用說明","approved":False,"boundary_reason":"whisper_segment"}])
         self.write("config.json",{"product_id":"demo","theme":{"name":"x","keywords":["x"]},"target_seconds":8,"count":1,"cta":"了解更多","font_file":None,"font_family":None,"music_file":None,"music_volume":.1})
         (self.product/"media/a.mp4").write_bytes(b"unused")
         self.brief={"brand":"品牌","product_id":"demo","product_name":"產品","ta":"成人","theme":"使用","direction":"清楚","cta":"了解更多","target_seconds":8,"count":1,"approved_claims":["容易使用"],"forbidden_claims":[],"allowed_source_ids":["s1"],"include_images":False,"max_requests":3,"music_file":None}

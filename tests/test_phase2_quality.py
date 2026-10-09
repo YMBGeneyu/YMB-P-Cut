@@ -16,6 +16,28 @@ import workflow_status
 
 
 class Phase2QualityTests(unittest.TestCase):
+    def test_real_turbo_json_segments_at_whisper_boundaries(self):
+        paths=sorted(ROOT.glob("setup_check/phase2-transcription-benchmark*/large-v3-turbo-mlx-warm/*.json"))
+        if not paths:self.skipTest("本機沒有 Phase 2 turbo benchmark JSON")
+        payload=json.loads(paths[0].read_text(encoding="utf-8"));raw=payload["segments"]
+        rows=factory._whisper_transcript_segments(raw)
+        durations=[row["end"]-row["start"] for row in rows]
+        self.assertGreaterEqual(sum(3<=value<=15 for value in durations)/len(durations),0.80)
+        self.assertGreaterEqual(sum(2<=value<=5 for value in durations),5)
+        word_starts={round(float(word["start"]),3) for segment in raw for word in segment.get("words",[])}
+        word_ends={round(float(word["end"]),3) for segment in raw for word in segment.get("words",[])}
+        self.assertTrue(all(row["start"] in word_starts and row["end"] in word_ends for row in rows))
+
+    def test_prefilter_additions_and_greeting_false_positive(self):
+        for word in ("母親節","父親節","買一送一","下單","免運","折扣碼","限時","直播價"):
+            self.assertTrue(ai_workflow._is_excluded_clip(f"現在{word}喔"),word)
+        self.assertTrue(ai_workflow._is_excluded_clip("大家好，歡迎各位觀眾朋友"))
+        self.assertFalse(ai_workflow._is_excluded_clip("大家好，益生菌活著到腸道才有用"))
+
+    def test_legacy_transcript_without_boundary_cannot_be_hook(self):
+        self.assertFalse(ai_workflow._semantic_complete({"duration":4,"text":"舊逐字稿"}))
+        self.assertTrue(ai_workflow._semantic_complete({"duration":4,"text":"新逐字稿","boundary_reason":"whisper_segment"}))
+
     def test_review_segments_are_source_usable_and_ai_still_skips_them(self):
         self.assertTrue(workflow_status.source_state_usable("2 段需處理"))
         with tempfile.TemporaryDirectory() as value:

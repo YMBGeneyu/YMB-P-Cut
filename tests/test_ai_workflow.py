@@ -61,9 +61,9 @@ class AIWorkflowTests(unittest.TestCase):
             (self.product / directory).mkdir()
         self.write("sources.json", [{"id": "source-a", "file": "media/a.mp4", "transcript_file": "transcripts/a.json"}])
         self.write("transcripts/a.json", [
-            {"start": 0, "end": 4, "text": "這是產品的第一段原音", "approved": False},
-            {"start": 4, "end": 8, "text": "這是產品的第二段原音", "approved": False},
-            {"start": 8, "end": 12, "text": "不會被選到的片段", "approved": False},
+            {"start": 0, "end": 4, "text": "這是產品的第一段原音", "approved": False, "boundary_reason": "whisper_segment"},
+            {"start": 4, "end": 8, "text": "這是產品的第二段原音", "approved": False, "boundary_reason": "whisper_segment"},
+            {"start": 8, "end": 12, "text": "不會被選到的片段", "approved": False, "boundary_reason": "whisper_segment"},
         ])
         self.write("config.json", {"product_id": "demo", "theme": {"name": "原設定", "keywords": ["產品"]},
                                    "target_seconds": 20, "count": 1, "cta": "原 CTA", "font_file": None,
@@ -226,6 +226,34 @@ class AIWorkflowTests(unittest.TestCase):
         self.assertEqual(draft["rejected_versions"][0]["reason"],"duration_too_short")
         self.assertIn("只有 0 支", draft["shortfall_reason"])
 
+    def test_one_bad_outline_is_rejected_without_stopping_other_version(self):
+        class OneBadOutlineClient(FakeClient):
+            def complete(self, **kwargs):
+                result = super().complete(**kwargs)
+                if kwargs["name"] == "video_versions":
+                    bad = dict(result["versions"][0])
+                    bad["hypothesis"] = "格式錯誤的候選版本"
+                    bad["outline"] = [{"role": "角色錯誤", "intent": "錯誤"}]
+                    result["versions"].append(bad)
+                return result
+        with mock.patch.object(ai_workflow, "client_factory", OneBadOutlineClient):
+            path = ai_workflow.plan_with_ai(self.product, dict(self.brief, count=2), "secret", "outline-test", True)
+        draft = ai_workflow.load_draft(path)
+        self.assertEqual(len(draft["versions"]), 1)
+        rejected = next(item for item in draft["rejected_versions"] if item["reason"] == "outline_invalid")
+        self.assertIn("五格大綱", rejected["reason_text"])
+
+    def test_program_supplies_duration_budget_and_explicit_exclusions(self):
+        with mock.patch.object(ai_workflow, "client_factory", FakeClient):
+            ai_workflow.plan_with_ai(self.product, self.brief, "secret", "prompt-test", True)
+        selection_prompt = next(call["messages"][1]["content"][0]["text"] for call in FakeClient.calls
+                                if call["name"] == "clip_selection")
+        version_prompt = next(call["messages"][1]["content"][0]["text"] for call in FakeClient.calls
+                              if call["name"] == "video_versions")
+        self.assertIn("導購、價格、抽獎、遊戲、寒暄或節日", selection_prompt)
+        self.assertIn("duration_budget=", version_prompt)
+        self.assertIn("不要自行推測或重算", version_prompt)
+
     def test_http_error_redacts_api_key(self):
         secret = "sk-super-secret"
         error = urllib.error.HTTPError(ai_workflow.API_URL, 401, "unauthorized", {},
@@ -263,9 +291,9 @@ class AIWorkflowTests(unittest.TestCase):
             "sine=frequency=220:sample_rate=48000:duration=12", "-c:a", "pcm_s16le", str(music),
         ], check=True, capture_output=True, text=True)
         self.write("transcripts/a.json", [
-            {"start": 0, "end": 4, "text": "Product demonstration one.", "approved": False},
-            {"start": 4, "end": 8, "text": "Product demonstration two.", "approved": False},
-            {"start": 8, "end": 12, "text": "Unused source material.", "approved": False},
+            {"start": 0, "end": 4, "text": "Product demonstration one.", "approved": False, "boundary_reason": "punctuation"},
+            {"start": 4, "end": 8, "text": "Product demonstration two.", "approved": False, "boundary_reason": "punctuation"},
+            {"start": 8, "end": 12, "text": "Unused source material.", "approved": False, "boundary_reason": "punctuation"},
         ])
         brief = dict(self.brief, cta="Learn more", music_file="brand/music.wav")
         with mock.patch.object(ai_workflow, "client_factory", FakeClient):

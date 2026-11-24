@@ -1,5 +1,10 @@
 # YMB P-Cut Windows 版
 
+## 說明書
+
+- [從 GitHub 下載、安裝、更新與交接](從GitHub安裝說明-Windows.md)
+- [完整程式使用說明書](程式使用說明書-Windows.md)
+
 ## 支援環境
 
 - Windows 10 或 Windows 11，64 位元。
@@ -9,7 +14,7 @@
 
 ## 第一次安裝
 
-1. 從 GitHub 的 `windows-pc` 分支下載 ZIP 並完整解壓縮，不能直接在 ZIP 裡執行。
+1. 依照[從 GitHub 安裝說明](從GitHub安裝說明-Windows.md)，從 `windows-pc` 分支下載 ZIP 並完整解壓縮，不能直接在 ZIP 裡執行。
 2. 雙擊 **安裝 Windows.bat**。
 3. Windows 若詢問是否允許 PowerShell 或 winget 安裝 Python／FFmpeg，請允許。
 4. 安裝完成後雙擊 **開始 Windows.bat**。

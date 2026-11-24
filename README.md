@@ -4,6 +4,9 @@
 
 此 `windows-pc` 分支提供 Windows 10／11 視窗介面、本機 Whisper 轉錄、OpenAI 語意選片與腳本規劃，以及核准後批次渲染。Windows 安裝與啟動方式請先看 [README-WINDOWS.md](README-WINDOWS.md)。
 
+- [從 GitHub 安裝 Windows 版](從GitHub安裝說明-Windows.md)
+- [Windows 完整程式使用說明書](程式使用說明書-Windows.md)
+
 第一次使用請雙擊「安裝 Windows.bat」，它會準備 Python 3.11、Tk、FFmpeg、Whisper small、繁體中文字體與 Windows 認證管理員套件。
 
 ## 開始使用

@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Native macOS Tk interface for the local-first video factory."""
+"""Native Windows/macOS Tk interface for the local-first video factory."""
 from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import queue
 import re
 import shutil
@@ -22,6 +23,8 @@ APP_DIR = Path(__file__).resolve().parent
 LAYOUTS = {"模糊背景＋完整畫面":"blur_fit", "中央裁切滿版":"center_crop"}
 SUBTITLE_MODES = {"下方字幕":"bottom", "上方字幕":"top", "不燒字幕":"off"}
 PRODUCT_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
+TRANSCRIPTION_MODELS = ("small", "medium") if sys.platform == "win32" else ("small", "medium", "large-v3-turbo-mlx")
+DEFAULT_TRANSCRIPTION_MODEL = "small" if sys.platform == "win32" else "large-v3-turbo-mlx"
 
 
 def _module(name: str, filename: str):
@@ -57,7 +60,7 @@ def bind_close_shortcuts(window: Any) -> None:
     close = window.destroy
     window.protocol("WM_DELETE_WINDOW", close)
     window.bind("<Escape>", lambda _event: close())
-    window.bind("<Command-w>", lambda _event: close())
+    window.bind("<Control-w>" if sys.platform == "win32" else "<Command-w>", lambda _event: close())
 
 
 def clean_lines(value: str) -> list[str]:
@@ -288,8 +291,8 @@ class VideoFactoryApp(tk.Tk):
         self._guide(self.media_tab,"media")
         options=ttk.Frame(self.media_tab);options.pack(fill="x",pady=(0,8))
         ttk.Label(options,text="轉錄模型").pack(side="left")
-        self.transcription_model=tk.StringVar(value="large-v3-turbo-mlx")
-        ttk.Combobox(options,textvariable=self.transcription_model,values=("small","medium","large-v3-turbo-mlx"),state="readonly",width=24).pack(side="left",padx=6)
+        self.transcription_model=tk.StringVar(value=DEFAULT_TRANSCRIPTION_MODEL)
+        ttk.Combobox(options,textvariable=self.transcription_model,values=TRANSCRIPTION_MODELS,state="readonly",width=24).pack(side="left",padx=6)
         ttk.Button(options,text="管理詞彙表…",command=self._manage_glossary).pack(side="left",padx=8)
         ttk.Label(options,text="首次使用模型會先提示下載；公司影片不會因此上傳。",foreground="#555555").pack(side="left")
         buttons = ttk.Frame(self.media_tab); buttons.pack(fill="x", pady=(0, 8))
@@ -351,7 +354,8 @@ class VideoFactoryApp(tk.Tk):
         grid=ttk.Frame(self.ai_tab); grid.pack(fill="x")
         ttk.Label(grid,text="OpenAI API 金鑰").grid(row=0,column=0,sticky="w",pady=5)
         self.key_var=tk.StringVar(); ttk.Entry(grid,textvariable=self.key_var,show="•",width=55).grid(row=0,column=1,sticky="ew",padx=8)
-        self.remember_var=tk.BooleanVar(value=False); ttk.Checkbutton(grid,text="記住到 macOS 鑰匙圈",variable=self.remember_var).grid(row=0,column=2,sticky="w")
+        vault_name="Windows 認證管理員" if sys.platform=="win32" else "macOS 鑰匙圈"
+        self.remember_var=tk.BooleanVar(value=False); ttk.Checkbutton(grid,text=f"記住到 {vault_name}",variable=self.remember_var).grid(row=0,column=2,sticky="w")
         ttk.Button(grid,text="刪除已記住金鑰",command=self._forget_key).grid(row=0,column=3,sticky="w",padx=5)
         ttk.Label(grid,text="模型").grid(row=1,column=0,sticky="w",pady=5)
         self.model_var=tk.StringVar(value="gpt-5.4-mini"); ttk.Entry(grid,textvariable=self.model_var).grid(row=1,column=1,sticky="ew",padx=8)
@@ -474,7 +478,7 @@ class VideoFactoryApp(tk.Tk):
     def _notify(self,title: str,message: str) -> None:
         try:self.bell()
         except tk.TclError:pass
-        threading.Thread(target=workflow_status.notify_macos,args=(title,message),daemon=True).start()
+        threading.Thread(target=workflow_status.notify_system,args=(title,message),daemon=True).start()
 
     def _result_dialog(self,title: str,summary: str,reasons: list[str]|None=None,folder: Path|None=None) -> None:
         window=tk.Toplevel(self);window.title(title);window.geometry("640x250");window.transient(self)
@@ -559,9 +563,9 @@ class VideoFactoryApp(tk.Tk):
         self.product=Path(self.product_combo.get()).resolve(); project_store.remember_project(self.product); self.draft_path=None; self.draft={}; self.versions.delete(*self.versions.get_children())
         self.allow_cloud.set(False); self.include_images.set(False)
         try:
-            configured=str(operator.read_json(self.product/"config.json").get("transcription_model","large-v3-turbo-mlx"))
-            self.transcription_model.set(configured if configured in {"small","medium","large-v3-turbo-mlx"} else "large-v3-turbo-mlx")
-        except Exception:self.transcription_model.set("large-v3-turbo-mlx")
+            configured=str(operator.read_json(self.product/"config.json").get("transcription_model",DEFAULT_TRANSCRIPTION_MODEL))
+            self.transcription_model.set(configured if configured in TRANSCRIPTION_MODELS else DEFAULT_TRANSCRIPTION_MODEL)
+        except Exception:self.transcription_model.set(DEFAULT_TRANSCRIPTION_MODEL)
         self._refresh_sources(); self._load_brief();self._refresh_home_outputs(self.product)
     def _new_product(self) -> None:
         name=simpledialog.askstring("新增專案 1/3","專案名稱（英數、底線或連字號）：",parent=self)
@@ -1096,6 +1100,7 @@ class VideoFactoryApp(tk.Tk):
     def _open_path(self,path: Path) -> None:
         path.mkdir(parents=True,exist_ok=True) if not path.suffix and not path.exists() else None
         if sys.platform=="darwin": subprocess.Popen(["open",str(path)],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        elif sys.platform=="win32": os.startfile(str(path))
         else: messagebox.showinfo("位置",str(path))
     def _doctor(self) -> None:
         doctor=_module("video_factory_doctor","doctor.py")

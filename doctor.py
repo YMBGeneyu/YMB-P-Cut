@@ -22,45 +22,54 @@ def run_check() -> list[dict[str, object]]:
 
     record("Python 環境", Path(sys.prefix).resolve() == (ROOT / ".venv").resolve(),
            f"{sys.version.split()[0]} / {sys.prefix}")
-    for package in ("openai-whisper", "mlx-whisper", "opencc-python-reimplemented", "torch", "numpy", "numba", "tiktoken", "keyring"):
+    packages = ["openai-whisper", "opencc-python-reimplemented", "torch", "numpy", "numba", "tiktoken", "keyring"]
+    if sys.platform == "darwin":
+        packages.extend(["mlx", "mlx-whisper"])
+    installer = "安裝 Windows.bat" if sys.platform == "win32" else "重新安裝.command"
+    for package in packages:
         try:
             version = importlib.metadata.version(package)
             record(package, True, version)
         except importlib.metadata.PackageNotFoundError:
-            record(package, False, "尚未安裝；請執行重新安裝.command")
+            record(package, False, f"尚未安裝；請執行{installer}")
     try:
         process = subprocess.run([sys.executable, "-c", "import tkinter; print(tkinter.TkVersion)"],
                                  capture_output=True, text=True, timeout=20)
-        record("Mac 視窗套件", process.returncode == 0,
-               process.stdout.strip() if process.returncode == 0 else "請安裝 python-tk@3.11")
+        record("視窗套件", process.returncode == 0,
+               process.stdout.strip() if process.returncode == 0 else "請重新安裝含 Tcl/Tk 的 Python 3.11")
     except (OSError, subprocess.SubprocessError) as exc:
-        record("Mac 視窗套件", False, str(exc))
+        record("視窗套件", False, str(exc))
     try:
+        model_name = "small" if sys.platform == "win32" else "base"
         process = subprocess.run(
-            [sys.executable, "-c", "import whisper,torch; print(whisper._MODELS['base'])"],
+            [sys.executable, "-c", f"import whisper,torch; print(whisper._MODELS['{model_name}'])"],
             text=True, capture_output=True, timeout=60,
         )
         if process.returncode:
             raise RuntimeError(process.stderr[-800:])
         expected_hash = process.stdout.strip().splitlines()[-1].split("/")[-2]
-        model = ROOT / "models/base.pt"
+        model = ROOT / f"models/{model_name}.pt"
         digest = hashlib.sha256()
         with model.open("rb") as handle:
             for block in iter(lambda: handle.read(1024 * 1024), b""):
                 digest.update(block)
-        record("轉錄模型完整性", digest.hexdigest() == expected_hash, "base.pt SHA-256 比對")
+        record("轉錄模型完整性", digest.hexdigest() == expected_hash, f"{model_name}.pt SHA-256 比對")
     except (OSError, RuntimeError, IndexError, subprocess.SubprocessError) as exc:
         record("轉錄模型完整性", False, str(exc))
 
-    whisper_cli = ROOT / ".venv/bin/whisper"
+    whisper_cli = (ROOT / ".venv/Scripts/whisper.exe" if sys.platform == "win32"
+                   else ROOT / ".venv/bin/whisper")
     try:
-        first_line = whisper_cli.read_text().splitlines()[0]
-        expected = str(ROOT / ".venv/bin/python")
-        # A moved venv can keep a stale executable shebang. Reinstallation repairs it.
-        valid = first_line.startswith("#!") and Path(first_line[2:]).is_file()
-        if first_line.startswith("#!") and ".venv/bin/python" in first_line:
-            valid = valid and first_line[2:] == expected
-        record("轉錄啟動路徑", valid, "有效" if valid else "環境可能搬移過；請執行重新安裝.command")
+        if sys.platform == "win32":
+            valid = whisper_cli.is_file()
+        else:
+            first_line = whisper_cli.read_text().splitlines()[0]
+            expected = str(ROOT / ".venv/bin/python")
+            # A moved venv can keep a stale executable shebang. Reinstallation repairs it.
+            valid = first_line.startswith("#!") and Path(first_line[2:]).is_file()
+            if first_line.startswith("#!") and ".venv/bin/python" in first_line:
+                valid = valid and first_line[2:] == expected
+        record("轉錄啟動路徑", valid, "有效" if valid else f"環境可能搬移過；請執行{installer}")
     except (OSError, IndexError) as exc:
         record("轉錄啟動路徑", False, str(exc))
 

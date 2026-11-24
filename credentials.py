@@ -1,4 +1,4 @@
-"""Store credentials only in the macOS Keychain, never project files."""
+"""Store credentials in the operating-system credential vault, never project files."""
 from __future__ import annotations
 
 import sys
@@ -12,13 +12,19 @@ class CredentialError(Exception):
 
 
 def _backend():
-    if sys.platform != "darwin":
-        raise CredentialError("系統鑰匙圈功能目前只支援 Mac；可改用本次執行的金鑰欄位。")
     try:
-        from keyring.backends.macOS import Keyring
-        return Keyring()
+        if sys.platform == "darwin":
+            from keyring.backends.macOS import Keyring
+            return Keyring()
+        if sys.platform == "win32":
+            import keyring
+            backend = keyring.get_keyring()
+            if backend.priority <= 0:
+                raise RuntimeError("沒有可用的 Windows 認證管理員後端")
+            return backend
+        raise RuntimeError("不支援的作業系統")
     except Exception:
-        raise CredentialError("無法使用 macOS 鑰匙圈。請使用本次執行的金鑰欄位，或重新安裝工具。") from None
+        raise CredentialError("無法使用系統認證管理員。請使用本次執行的金鑰欄位，或重新安裝工具。") from None
 
 
 def load_key() -> str:
@@ -38,7 +44,7 @@ def save_key(key: str) -> None:
     except CredentialError:
         raise
     except Exception:
-        raise CredentialError("無法將金鑰保存至 macOS 鑰匙圈。金鑰未寫入專案檔案。") from None
+        raise CredentialError("無法將金鑰保存至系統認證管理員。金鑰未寫入專案檔案。") from None
 
 
 def delete_key() -> None:

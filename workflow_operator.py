@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
 import shlex
 import shutil
@@ -511,6 +512,8 @@ def open_renders(product: Path) -> None:
     destination.mkdir(parents=True, exist_ok=True)
     if sys.platform == "darwin":
         subprocess.run(["open", str(destination)], check=False)
+    elif sys.platform == "win32":
+        os.startfile(str(destination))
     else:
         print(f"成品資料夾：{destination}")
 

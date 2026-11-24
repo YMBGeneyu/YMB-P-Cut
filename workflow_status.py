@@ -3,8 +3,10 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import re
 import subprocess
+import sys
 import uuid
 from collections import Counter
 from datetime import datetime
@@ -311,13 +313,30 @@ def append_history(project: Path, record: dict[str, Any]) -> Path:
     return path
 
 
-def notify_macos(title: str, message: str) -> bool:
-    script = "on run argv\n display notification (item 2 of argv) with title (item 1 of argv) sound name \"Glass\"\nend run"
+def notify_system(title: str, message: str) -> bool:
     try:
-        result = subprocess.run(["osascript", "-e", script, title, message], capture_output=True, text=True, timeout=10)
+        if sys.platform == "darwin":
+            script = "on run argv\n display notification (item 2 of argv) with title (item 1 of argv) sound name \"Glass\"\nend run"
+            result = subprocess.run(["osascript", "-e", script, title, message], capture_output=True, text=True, timeout=10)
+        elif sys.platform == "win32":
+            script = ("Add-Type -AssemblyName System.Windows.Forms; "
+                      "$n=New-Object System.Windows.Forms.NotifyIcon; "
+                      "$n.Icon=[System.Drawing.SystemIcons]::Information; $n.Visible=$true; "
+                      "$n.BalloonTipTitle=$env:YMB_PCUT_TITLE; $n.BalloonTipText=$env:YMB_PCUT_MESSAGE; "
+                      "$n.ShowBalloonTip(4000); Start-Sleep -Seconds 4; $n.Dispose()")
+            environment = dict(os.environ, YMB_PCUT_TITLE=str(title), YMB_PCUT_MESSAGE=str(message))
+            result = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
+                                    capture_output=True, text=True, timeout=10, env=environment)
+        else:
+            return False
         return result.returncode == 0
     except (OSError, subprocess.SubprocessError):
         return False
+
+
+def notify_macos(title: str, message: str) -> bool:
+    """Backward-compatible name used by older integrations."""
+    return notify_system(title, message)
 
 
 def rejection_lines(draft: dict[str, Any]) -> list[str]:

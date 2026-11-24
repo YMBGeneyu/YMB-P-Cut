@@ -181,7 +181,7 @@ def init_product(root: Path) -> None:
         "font_family": font_family,
         "music_file": None,
         "music_volume": 0.10,
-        "transcription_model": "large-v3-turbo-mlx",
+        "transcription_model": "small" if sys.platform == "win32" else "large-v3-turbo-mlx",
         "product_terms": [],
         "subtitle_mode": "bottom",
         "subtitle_size": 54,
@@ -199,8 +199,11 @@ def init_product(root: Path) -> None:
 
 def _require_program(name: str) -> str:
     if name in {"whisper", "mlx_whisper"}:
-        local = Path(__file__).resolve().parent / ".venv" / "bin" / name
-        if local.is_file():
+        app = Path(__file__).resolve().parent
+        candidates = ([app / ".venv" / "Scripts" / f"{name}.exe", app / ".venv" / "Scripts" / name]
+                      if sys.platform == "win32" else [app / ".venv" / "bin" / name])
+        local = next((path for path in candidates if path.is_file()), None)
+        if local is not None:
             return str(local)
     if name in {"ffmpeg", "ffprobe"}:
         for prefix in ("/opt/homebrew", "/usr/local"):
@@ -334,6 +337,8 @@ def transcription_model_download_required(model: str) -> bool:
     if selected in {"small", "medium", "base"}:
         return not (app / "models" / f"{selected}.pt").is_file()
     if selected == "large-v3-turbo-mlx":
+        if sys.platform == "win32":
+            return True
         cache = Path.home() / ".cache" / "huggingface" / "hub" / "models--mlx-community--whisper-large-v3-turbo"
         turbo_missing = not cache.is_dir() or not any(cache.glob("snapshots/*"))
         # The safety fallback can invoke small automatically, so its possible
@@ -348,7 +353,8 @@ def _to_traditional_chinese(value: str) -> str:
     try:
         from opencc import OpenCC
     except ImportError as exc:
-        raise FactoryError("缺少繁體轉換套件；請執行重新安裝.command") from exc
+        installer = "安裝 Windows.bat" if sys.platform == "win32" else "重新安裝.command"
+        raise FactoryError(f"缺少繁體轉換套件；請執行{installer}") from exc
     if _OPENCC_CONVERTER is None:
         _OPENCC_CONVERTER = OpenCC("s2twp")
     return str(_OPENCC_CONVERTER.convert(value))
@@ -417,6 +423,8 @@ def transcribe(root: Path, source_ids: list[str] | None = None, force: bool = Fa
         raise FactoryError("轉錄模型名稱無效")
     if selected_model not in {"base", "small", "medium", "large-v3-turbo-mlx"}:
         raise FactoryError("轉錄模型必須是 base、small、medium 或 large-v3-turbo-mlx")
+    if sys.platform == "win32" and selected_model == "large-v3-turbo-mlx":
+        raise FactoryError("Windows 不支援 MLX 轉錄；請在素材頁改選 small 或 medium。")
     whisper = _require_program("mlx_whisper" if selected_model == "large-v3-turbo-mlx" else "whisper")
     # Whisper resolves an already downloaded checkpoint through --model_dir.
     # Keep --model stable so installing a model does not change command semantics.

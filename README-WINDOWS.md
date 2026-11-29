@@ -1,5 +1,9 @@
 # YMB P-Cut Windows 版
 
+## 給同事的安裝與操作文件
+
+[下載 YMB P-Cut Windows 版安裝與使用說明書（Word）](docs/YMB-P-Cut-Windows-安裝與使用說明書.docx)
+
 ## 說明書
 
 - [從 GitHub 下載、安裝、更新與交接](從GitHub安裝說明-Windows.md)
